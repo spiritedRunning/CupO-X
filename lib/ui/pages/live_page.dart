@@ -204,13 +204,18 @@ class _LivePageState extends State<LivePage> {
     });
   }
 
-  Future<void> _openLivePlayer(int groupIndex, int channelIndex) async {
-    if (_isPlayerRouteOpen || _groups.isEmpty) return;
+  Future<void> _openLivePlayer(
+    int groupIndex,
+    int channelIndex, {
+    List<LiveGroup>? groupsOverride,
+  }) async {
+    final activeGroups = groupsOverride ?? _groups;
+    if (_isPlayerRouteOpen || activeGroups.isEmpty) return;
     _isPlayerRouteOpen = true;
     _autoPlayArmedForVisit = false;
 
-    final safeGroupIdx = groupIndex.clamp(0, _groups.length - 1);
-    final group = _groups[safeGroupIdx];
+    final safeGroupIdx = groupIndex.clamp(0, activeGroups.length - 1);
+    final group = activeGroups[safeGroupIdx];
     if (group.channels.isNotEmpty) {
       final safeChIdx = channelIndex.clamp(0, group.channels.length - 1);
       final ch = group.channels[safeChIdx];
@@ -226,19 +231,20 @@ class _LivePageState extends State<LivePage> {
       try {
         final launcher = widget.onOpenLivePlayer;
         if (launcher != null) {
-          await launcher(_groups, safeGroupIdx, safeChIdx, _loadedUrl);
+          await launcher(activeGroups, safeGroupIdx, safeChIdx, _loadedUrl);
         } else if (mounted) {
           await Navigator.of(context).push(
             MaterialPageRoute<void>(
               builder: (_) => PlayerPage.live(
                 sourceManager: widget.sourceManager,
-                liveGroups: _groups,
+                liveGroups: activeGroups,
                 initialLiveGroupIndex: safeGroupIdx,
                 initialLiveChannelIndex: safeChIdx,
                 liveSourceUrl: _loadedUrl,
               ),
             ),
           );
+          if (mounted) setState(() {});
         }
       } finally {
         _isPlayerRouteOpen = false;
@@ -246,6 +252,30 @@ class _LivePageState extends State<LivePage> {
     } else {
       _isPlayerRouteOpen = false;
     }
+  }
+
+  List<LiveGroup> _buildDisplayGroups() {
+    final storage = widget.sourceManager.storage;
+    if (!storage.isInitialized || _groups.isEmpty) return _groups;
+    final favNames = storage.getFavoriteLiveChannels();
+    if (favNames.isEmpty) return _groups;
+
+    final byName = <String, LiveChannel>{};
+    for (final g in _groups) {
+      for (final ch in g.channels) {
+        byName.putIfAbsent(ch.name.trim(), () => ch);
+      }
+    }
+    final favChannels = <LiveChannel>[];
+    for (final name in favNames) {
+      final ch = byName[name];
+      if (ch != null) favChannels.add(ch);
+    }
+    if (favChannels.isEmpty) return _groups;
+    return [
+      LiveGroup(name: '⭐ 收藏频道', channels: favChannels),
+      ..._groups,
+    ];
   }
 
   @override
@@ -304,12 +334,63 @@ class _LivePageState extends State<LivePage> {
       );
     }
 
-    final safeGroupIdx = _groups.isEmpty
+    final displayGroups = _buildDisplayGroups();
+    final safeGroupIdx = displayGroups.isEmpty
         ? 0
-        : _selectedGroupIndex.clamp(0, _groups.length - 1);
-    final currentGroup = _groups.isNotEmpty ? _groups[safeGroupIdx] : null;
+        : _selectedGroupIndex.clamp(0, displayGroups.length - 1);
+    final currentGroup =
+        displayGroups.isNotEmpty ? displayGroups[safeGroupIdx] : null;
+    final storage = widget.sourceManager.storage;
+    final favSet = storage.isInitialized
+        ? storage.getFavoriteLiveChannels().toSet()
+        : const <String>{};
+    final textScale =
+        MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.6);
 
     final viewPadding = MediaQuery.paddingOf(context);
+    final sourcePills = SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        children: [
+          for (var i = 0; i < sources.length; i++) ...[
+            if (i > 0) const SizedBox(width: 8),
+            CupoFocusPill(
+              key: ValueKey('live_src_$i'),
+              label: sources[i].name,
+              selected: i == _selectedSourceIndex,
+              autoSelectOnFocus: false,
+              fontSize: 12.5,
+              padding: const EdgeInsets.symmetric(
+                horizontal: 14,
+                vertical: 7,
+              ),
+              onSelect: () => _loadSource(i, sources[i]),
+            ),
+          ],
+        ],
+      ),
+    );
+    final actionButtons = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        IconButton(
+          key: const ValueKey('live_lan_push_btn'),
+          onPressed: _showLiveLanPushDialog,
+          icon: const Icon(Icons.qr_code_2_rounded, size: 20),
+          tooltip: '手机扫码推送直播源',
+        ),
+        IconButton(
+          onPressed: () {
+            final safeIdx = _selectedSourceIndex.clamp(0, sources.length - 1);
+            _loadSource(safeIdx, sources[safeIdx]);
+          },
+          icon: const Icon(Icons.refresh_rounded, size: 20),
+          tooltip: '刷新直播列表',
+        ),
+      ],
+    );
+
     return Padding(
       padding: EdgeInsets.fromLTRB(
         isWide ? 32 : 16,
@@ -320,72 +401,59 @@ class _LivePageState extends State<LivePage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          // Live source selector
-          Row(
-            children: [
-              const Text(
-                '直播频道',
-                style: TextStyle(
-                  color: CupoColors.textPrimary,
-                  fontSize: 20,
-                  fontWeight: FontWeight.w800,
-                ),
-              ),
-              const SizedBox(width: 14),
-              Expanded(
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  padding: const EdgeInsets.symmetric(vertical: 4),
-                  child: Row(
-                    children: [
-                      for (var i = 0; i < sources.length; i++) ...[
-                        if (i > 0) const SizedBox(width: 8),
-                        CupoFocusPill(
-                          key: ValueKey('live_src_$i'),
-                          label: sources[i].name,
-                          selected: i == _selectedSourceIndex,
-                          autoSelectOnFocus: false,
-                          fontSize: 12.5,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 14,
-                            vertical: 7,
-                          ),
-                          onSelect: () => _loadSource(i, sources[i]),
-                        ),
-                      ],
-                    ],
+          // Live source selector (stack on narrow/large-font mobile so source pills aren't squeezed)
+          if (isWide)
+            Row(
+              children: [
+                const Text(
+                  '直播频道',
+                  style: TextStyle(
+                    color: CupoColors.textPrimary,
+                    fontSize: 20,
+                    fontWeight: FontWeight.w800,
                   ),
                 ),
-              ),
-              IconButton(
-                key: const ValueKey('live_lan_push_btn'),
-                onPressed: _showLiveLanPushDialog,
-                icon: const Icon(Icons.qr_code_2_rounded, size: 20),
-                tooltip: '手机扫码推送直播源',
-              ),
-              IconButton(
-                onPressed: () {
-                  final safeIdx =
-                      _selectedSourceIndex.clamp(0, sources.length - 1);
-                  _loadSource(safeIdx, sources[safeIdx]);
-                },
-                icon: const Icon(Icons.refresh_rounded, size: 20),
-                tooltip: '刷新直播列表',
-              ),
-            ],
-          ),
-
-          if (_groups.isNotEmpty) ...[
-            const SizedBox(height: 12),
+                const SizedBox(width: 14),
+                Expanded(child: sourcePills),
+                actionButtons,
+              ],
+            )
+          else ...[
+            Row(
+              children: [
+                const Expanded(
+                  child: Text(
+                    '直播频道',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: CupoColors.textPrimary,
+                      fontSize: 20,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ),
+                actionButtons,
+              ],
+            ),
+            const SizedBox(height: 6),
             SizedBox(
-              height: 46,
+              width: double.infinity,
+              child: sourcePills,
+            ),
+          ],
+
+          if (displayGroups.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            SizedBox(
+              height: (46 * textScale).clamp(46.0, 68.0),
               child: ListView.separated(
                 scrollDirection: Axis.horizontal,
                 padding: const EdgeInsets.symmetric(vertical: 4),
-                itemCount: _groups.length,
+                itemCount: displayGroups.length,
                 separatorBuilder: (_, _) => const SizedBox(width: 8),
                 itemBuilder: (_, idx) {
-                  final g = _groups[idx];
+                  final g = displayGroups[idx];
                   final selected = idx == safeGroupIdx;
                   return CupoFocusPill(
                     key: ValueKey('live_group_${g.name}_$idx'),
@@ -481,24 +549,32 @@ class _LivePageState extends State<LivePage> {
                             padding: const EdgeInsets.only(bottom: 32),
                             gridDelegate:
                                 SliverGridDelegateWithMaxCrossAxisExtent(
-                              maxCrossAxisExtent: isWide ? 240 : 185,
+                              maxCrossAxisExtent: isWide
+                                  ? 240
+                                  : (textScale >= 1.25 ? 280 : 195),
                               mainAxisSpacing: 12,
                               crossAxisSpacing: 12,
-                              childAspectRatio: 2.35,
+                              mainAxisExtent:
+                                  (74 * textScale).clamp(74.0, 108.0),
                             ),
                             itemCount: currentGroup.channels.length,
                             itemBuilder: (_, idx) {
                               final ch = currentGroup.channels[idx];
+                              final isFav = favSet.contains(ch.name.trim());
                               return CupoFocusableBox(
-                                onTap: () => _openLivePlayer(safeGroupIdx, idx),
+                                onTap: () => _openLivePlayer(
+                                  safeGroupIdx,
+                                  idx,
+                                  groupsOverride: displayGroups,
+                                ),
                                 builder: (_, focused, hovered) => AnimatedScale(
                                   scale: focused ? 1.03 : 1.0,
                                   duration: const Duration(milliseconds: 140),
                                   child: AnimatedContainer(
                                     duration: const Duration(milliseconds: 150),
-                                    padding: const EdgeInsets.symmetric(
-                                      horizontal: 14,
-                                      vertical: 12,
+                                    padding: EdgeInsets.symmetric(
+                                      horizontal: isWide ? 14 : 12,
+                                      vertical: 10,
                                     ),
                                     decoration: BoxDecoration(
                                       color: focused || hovered
@@ -526,21 +602,21 @@ class _LivePageState extends State<LivePage> {
                                     child: Row(
                                       children: [
                                         Container(
-                                          width: 36,
-                                          height: 36,
+                                          width: isWide ? 36 : 32,
+                                          height: isWide ? 36 : 32,
                                           decoration: BoxDecoration(
                                             color: CupoColors.red
                                                 .withValues(alpha: 0.16),
                                             borderRadius:
                                                 BorderRadius.circular(10),
                                           ),
-                                          child: const Icon(
+                                          child: Icon(
                                             Icons.live_tv_rounded,
                                             color: CupoColors.red,
-                                            size: 19,
+                                            size: isWide ? 19 : 17,
                                           ),
                                         ),
-                                        const SizedBox(width: 12),
+                                        const SizedBox(width: 10),
                                         Expanded(
                                           child: Column(
                                             mainAxisAlignment:
@@ -560,11 +636,13 @@ class _LivePageState extends State<LivePage> {
                                                   fontWeight: FontWeight.w700,
                                                 ),
                                               ),
-                                              const SizedBox(height: 3),
+                                              const SizedBox(height: 2),
                                               Text(
                                                 ch.urls.length > 1
                                                     ? '${ch.urls.length} 条备用线路'
                                                     : '高清直播流',
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
                                                 style: const TextStyle(
                                                   color:
                                                       CupoColors.textSecondary,
@@ -573,6 +651,46 @@ class _LivePageState extends State<LivePage> {
                                               ),
                                             ],
                                           ),
+                                        ),
+                                        IconButton(
+                                          onPressed: () async {
+                                            final messenger =
+                                                ScaffoldMessenger.of(context);
+                                            final added = await widget
+                                                .sourceManager.storage
+                                                .toggleFavoriteLiveChannel(
+                                              ch.name,
+                                            );
+                                            if (!mounted) return;
+                                            setState(() {});
+                                            messenger.showSnackBar(
+                                              SnackBar(
+                                                duration: const Duration(
+                                                  milliseconds: 1200,
+                                                ),
+                                                content: Text(
+                                                  added
+                                                      ? '已收藏频道：${ch.name}'
+                                                      : '已取消收藏：${ch.name}',
+                                                ),
+                                              ),
+                                            );
+                                          },
+                                          padding: EdgeInsets.zero,
+                                          constraints: const BoxConstraints(
+                                            minWidth: 32,
+                                            minHeight: 32,
+                                          ),
+                                          icon: Icon(
+                                            isFav
+                                                ? Icons.star_rounded
+                                                : Icons.star_border_rounded,
+                                            size: 20,
+                                            color: isFav
+                                                ? CupoColors.gold
+                                                : CupoColors.textMuted,
+                                          ),
+                                          tooltip: isFav ? '取消收藏' : '收藏频道',
                                         ),
                                       ],
                                     ),

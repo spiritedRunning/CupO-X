@@ -384,8 +384,59 @@ class CmsSourceEngine {
       }
     }
 
+    if (sources.length > 1) {
+      final indexed = sources.asMap().entries.toList();
+      indexed.sort((a, b) {
+        final cmp = routePlayabilityRank(a.value)
+            .compareTo(routePlayabilityRank(b.value));
+        return cmp != 0 ? cmp : a.key.compareTo(b.key);
+      });
+      return [for (final e in indexed) e.value];
+    }
+
     return sources;
   }
+
+  /// Ranks a [PlaySource] by direct stream playability (lower is better):
+  /// 0 = direct media stream (`.m3u8` / `.mp4` / `.mkv` / `.flv` / `.ts` or `m3u8` route name)
+  /// 1 = other unknown URL
+  /// 2 = likely HTML player page (`.html` / `/share/` / non-media webpage)
+  static int routePlayabilityRank(PlaySource source) {
+    final lowerName = source.name.toLowerCase();
+    final hasDirectName = lowerName.contains('m3u8') ||
+        lowerName.contains('hls') ||
+        lowerName.contains('直连') ||
+        lowerName.contains('mp4');
+
+    var directUrlHits = 0;
+    var htmlUrlHits = 0;
+    final sampleCount = source.episodes.length < 3 ? source.episodes.length : 3;
+    for (var i = 0; i < sampleCount; i++) {
+      final u = source.episodes[i].url.trim().toLowerCase();
+      if (u.contains('.m3u8') ||
+          u.contains('/m3u8') ||
+          u.contains('.mp4') ||
+          u.contains('.mkv') ||
+          u.contains('.flv') ||
+          u.contains('.ts') ||
+          u.contains('.webm')) {
+        directUrlHits++;
+      } else if (u.contains('/share/') ||
+          u.endsWith('.html') ||
+          u.endsWith('.htm') ||
+          u.contains('play.php')) {
+        htmlUrlHits++;
+      }
+    }
+
+    if (directUrlHits > 0) return 0;
+    if (hasDirectName && htmlUrlHits == 0) return 0;
+    if (htmlUrlHits > 0) return 2;
+    return 1;
+  }
+
+  static bool isDirectPlayableSource(PlaySource source) =>
+      routePlayabilityRank(source) == 0;
 
   VodItem? _parseJsonVod(Map<String, dynamic> map, SiteConfig site) {
     final id = (map['vod_id'] ?? '').toString().trim();

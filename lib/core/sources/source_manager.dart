@@ -218,6 +218,12 @@ class SourceManager extends ChangeNotifier {
             .toList(),
       );
       await storage.saveSites(_sites);
+      if (_activeSiteKey.isEmpty ||
+          DoubanDiscoveryEngine.isDoubanSiteKey(_activeSiteKey) ||
+          !_sites.any((s) => s.key == _activeSiteKey)) {
+        _activeSiteKey = _preferredDefaultSiteKey();
+        await storage.setActiveSiteKey(_activeSiteKey);
+      }
     }
     if (lives != null && lives.isNotEmpty) {
       _liveSources = lives;
@@ -977,12 +983,10 @@ class SourceManager extends ChangeNotifier {
             .toList(),
       );
       await storage.saveSites(_sites);
-      if (_activeSiteKey.isEmpty) {
-        _activeSiteKey = DoubanDiscoveryEngine.siteKey;
-        await storage.setActiveSiteKey(_activeSiteKey);
-      } else if (!DoubanDiscoveryEngine.isDoubanSiteKey(_activeSiteKey) &&
+      if (_activeSiteKey.isEmpty ||
+          DoubanDiscoveryEngine.isDoubanSiteKey(_activeSiteKey) ||
           !_sites.any((s) => s.key == _activeSiteKey)) {
-        _activeSiteKey = DoubanDiscoveryEngine.siteKey;
+        _activeSiteKey = _preferredDefaultSiteKey();
         await storage.setActiveSiteKey(_activeSiteKey);
       }
     }
@@ -1004,6 +1008,18 @@ class SourceManager extends ChangeNotifier {
       }
     }
     notifyListeners();
+  }
+
+  String _preferredDefaultSiteKey() {
+    for (final s in _sites) {
+      if (s.enabled && s.type != SiteType.panHtml) {
+        return s.key;
+      }
+    }
+    for (final s in _sites) {
+      if (s.enabled) return s.key;
+    }
+    return _sites.isNotEmpty ? _sites.first.key : DoubanDiscoveryEngine.siteKey;
   }
 
   SiteConfig? _findSiteByKey(String key) {

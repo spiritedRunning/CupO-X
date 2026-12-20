@@ -16,6 +16,8 @@ import '../../core/models/vod_item.dart';
 import '../../core/player/dovi_p5_shader.dart';
 import '../../core/player/live_channel_navigator.dart';
 import '../../core/player/player_aspect_mode.dart';
+import '../../core/player/player_device_controls.dart';
+import '../../core/sources/cms_source_engine.dart';
 import '../../core/sources/source_manager.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
@@ -88,6 +90,7 @@ class _PlayerPageState extends State<PlayerPage> {
   Timer? _osdTimer;
   Timer? _progressSaveTimer;
   Timer? _hudHintTimer;
+  Timer? _mobileVolumeBarTimer;
   Timer? _statsTimer;
   Timer? _liveConnectWatchdog;
   final LiveZapDebouncer _liveZapDebouncer = LiveZapDebouncer();
@@ -103,6 +106,7 @@ class _PlayerPageState extends State<PlayerPage> {
   bool _hasReceivedValidPlayback = false;
   bool _retriedDirectWithoutProxy = false;
   int _autoFallbackStep = 0;
+  final Set<int> _vodTriedRoutes = {};
 
   // Live state
   late int _liveGroupIndex;
@@ -121,6 +125,10 @@ class _PlayerPageState extends State<PlayerPage> {
   double _proxySpeedBps = 0.0;
   double _volume = 100.0;
   double _lastNonZeroVolume = 100.0;
+  double _mobileSystemVolume = 0.8;
+  double _lastNonZeroMobileVolume = 0.8;
+  bool _showMobileVolumeBar = false;
+  final PlayerDeviceControls _deviceControls = const PlayerDeviceControls();
   double _speed = 1.0;
   String _aspectMode = 'fit';
   bool _isDesktopFullscreen = false;
@@ -201,6 +209,19 @@ class _PlayerPageState extends State<PlayerPage> {
     _bindPlayerStreams();
     if (_isApple) {
       _nativeEdrChannel.setMethodCallHandler(_handleNativeEdrMethodCall);
+    }
+    if (_isMobile) {
+      _deviceControls.setSystemVolumeChangedHandler(_onMobileSystemVolumeChanged);
+      unawaited(
+        _deviceControls.getVolume().then((v) {
+          if (mounted && v != null) {
+            setState(() {
+              _mobileSystemVolume = v;
+              if (v > 0.01) _lastNonZeroMobileVolume = v;
+            });
+          }
+        }),
+      );
     }
     _enterImmersiveIfMobile();
     _syncDesktopFullscreenState();
@@ -868,6 +889,38 @@ class _PlayerPageState extends State<PlayerPage> {
       }
     }
 
+    // Stage 3: automatically fail over to the next playable VOD route (preferring direct m3u8).
+    final vod = widget.vod;
+    if (vod != null && vod.playSources.length > 1) {
+      _vodTriedRoutes.add(_routeIndex);
+      int? bestNextRoute;
+      var bestRank = 999;
+      for (var i = 0; i < vod.playSources.length; i++) {
+        if (_vodTriedRoutes.contains(i)) continue;
+        final candidate = vod.playSources[i];
+        if (candidate.episodes.isEmpty) continue;
+        final isPan = candidate.episodes.any((e) => e.isPanLink);
+        if (isPan && !widget.sourceManager.hasCloudDriveBound) continue;
+        final rank = isPan ? 1 : CmsSourceEngine.routePlayabilityRank(candidate);
+        if (rank < bestRank) {
+          bestRank = rank;
+          bestNextRoute = i;
+        }
+      }
+      if (bestNextRoute != null) {
+        final nextSource = vod.playSources[bestNextRoute];
+        final nextEpIdx = _episodeIndex.clamp(0, nextSource.episodes.length - 1);
+        setState(() {
+          _routeIndex = bestNextRoute!;
+          _episodeIndex = nextEpIdx;
+          _errorMessage = '';
+        });
+        _showHudHint('当前线路无法播放，已自动切换：${nextSource.name}');
+        unawaited(_loadCurrentMedia());
+        return true;
+      }
+    }
+
     return false;
   }
 
@@ -917,6 +970,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _osdTimer?.cancel();
     _progressSaveTimer?.cancel();
     _hudHintTimer?.cancel();
+    _mobileVolumeBarTimer?.cancel();
     _statsTimer?.cancel();
     _liveConnectWatchdog?.cancel();
     _liveZapDebouncer.cancel();
@@ -925,6 +979,9 @@ class _PlayerPageState extends State<PlayerPage> {
     if (_isApple) {
       _nativeEdrChannel.setMethodCallHandler(null);
       unawaited(_nativeEdrChannel.invokeMethod<void>('dispose').catchError((_) {}));
+    }
+    if (_isMobile) {
+      _deviceControls.setSystemVolumeChangedHandler(null);
     }
     unawaited(_releaseActiveProxy());
     for (final sub in _subs) {
@@ -1243,6 +1300,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _pendingSeekMs = keepPos;
       _position = Duration.zero;
       _duration = Duration.zero;
+      _vodTriedRoutes.clear();
     });
     _showHudHint('切换线路：${nextSource.name}');
     _loadCurrentMedia();
@@ -1284,6 +1342,8 @@ class _PlayerPageState extends State<PlayerPage> {
     setState(() {
       _isResolving = true;
       _errorMessage = '';
+      _position = Duration.zero;
+      _duration = Duration.zero;
       _resolvingHint = '正在连接 ${ch.name}（线路 ${lineIdx + 1}）...';
       _qualityLabel = '直播 · 线路${lineIdx + 1}';
     });
@@ -1368,6 +1428,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _pendingSeekMs = seekMs;
       _position = Duration.zero;
       _duration = Duration.zero;
+      _vodTriedRoutes.clear();
     });
     _loadCurrentMedia();
   }
@@ -1468,7 +1529,7 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   void _seekRelative(int deltaSeconds) {
-    if (widget.isLiveMode || _duration.inMilliseconds <= 0) return;
+    if (_duration.inMilliseconds <= 0) return;
     final nextMs = (_position.inMilliseconds + deltaSeconds * 1000)
         .clamp(0, _duration.inMilliseconds);
     unawaited(_seekToPosition(Duration(milliseconds: nextMs)));
@@ -1482,6 +1543,144 @@ class _PlayerPageState extends State<PlayerPage> {
     unawaited(_setPlaybackVolume(next));
     _showHudHint('音量 ${next.round()}%');
     _wakeOsd();
+  }
+
+  void _scheduleMobileVolumeBarHide() {
+    _mobileVolumeBarTimer?.cancel();
+    _mobileVolumeBarTimer = Timer(const Duration(milliseconds: 2400), () {
+      if (mounted && _showMobileVolumeBar) {
+        setState(() => _showMobileVolumeBar = false);
+      }
+    });
+  }
+
+  void _onMobileSystemVolumeChanged(double volume) {
+    if (!mounted) return;
+    setState(() {
+      _mobileSystemVolume = volume;
+      if (volume > 0.01) _lastNonZeroMobileVolume = volume;
+      _showMobileVolumeBar = true;
+    });
+    _scheduleMobileVolumeBarHide();
+  }
+
+  Future<void> _toggleMobileVolumeBar() async {
+    if (_showMobileVolumeBar) {
+      _mobileVolumeBarTimer?.cancel();
+      setState(() => _showMobileVolumeBar = false);
+      return;
+    }
+    final current = await _deviceControls.getVolume();
+    if (!mounted) return;
+    setState(() {
+      if (current != null) {
+        _mobileSystemVolume = current;
+        if (current > 0.01) _lastNonZeroMobileVolume = current;
+      }
+      _showMobileVolumeBar = true;
+    });
+    _scheduleMobileVolumeBarHide();
+    _wakeOsd();
+  }
+
+  Widget _buildMobileRightVolumeBar() {
+    final pct = (_mobileSystemVolume * 100).round();
+    final icon = pct <= 0
+        ? Icons.volume_off_rounded
+        : (pct < 50 ? Icons.volume_down_rounded : Icons.volume_up_rounded);
+    return Positioned(
+      right: 18,
+      top: 0,
+      bottom: 0,
+      child: SafeArea(
+        left: false,
+        child: Center(
+          child: AnimatedOpacity(
+            opacity: _showMobileVolumeBar ? 1.0 : 0.0,
+            duration: const Duration(milliseconds: 180),
+            child: IgnorePointer(
+              ignoring: !_showMobileVolumeBar,
+              child: Container(
+                width: 44,
+                padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
+                decoration: BoxDecoration(
+                  color: const Color(0xD90A0B0E),
+                  borderRadius: BorderRadius.circular(22),
+                  border: Border.all(color: CupoColors.hairlineStrong),
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      '$pct%',
+                      style: const TextStyle(
+                        color: CupoColors.textPrimary,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    SizedBox(
+                      height: 118,
+                      child: RotatedBox(
+                        quarterTurns: 3,
+                        child: SliderTheme(
+                          data: SliderTheme.of(context).copyWith(
+                            trackHeight: 3,
+                            thumbShape: const RoundSliderThumbShape(
+                              enabledThumbRadius: 6,
+                            ),
+                            overlayShape: const RoundSliderOverlayShape(
+                              overlayRadius: 12,
+                            ),
+                            activeTrackColor: CupoColors.red,
+                            inactiveTrackColor: Colors.white24,
+                            thumbColor: Colors.white,
+                          ),
+                          child: Slider(
+                            value: _mobileSystemVolume.clamp(0.0, 1.0),
+                            min: 0.0,
+                            max: 1.0,
+                            onChangeStart: (_) => _mobileVolumeBarTimer?.cancel(),
+                            onChanged: (v) {
+                              if (v > 0.01) _lastNonZeroMobileVolume = v;
+                              setState(() => _mobileSystemVolume = v);
+                              unawaited(_deviceControls.setVolume(v));
+                            },
+                            onChangeEnd: (_) => _scheduleMobileVolumeBarHide(),
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    IconButton(
+                      onPressed: () {
+                        final next = _mobileSystemVolume > 0.01
+                            ? 0.0
+                            : (_lastNonZeroMobileVolume > 0.05
+                                ? _lastNonZeroMobileVolume
+                                : 0.6);
+                        if (next > 0.01) _lastNonZeroMobileVolume = next;
+                        setState(() => _mobileSystemVolume = next);
+                        unawaited(_deviceControls.setVolume(next));
+                        _scheduleMobileVolumeBarHide();
+                      },
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 32,
+                        minHeight: 32,
+                      ),
+                      icon: Icon(icon, size: 19, color: Colors.white),
+                      tooltip: pct <= 0 ? '取消静音' : '静音',
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   void _toggleMute() {
@@ -2398,8 +2597,7 @@ class _PlayerPageState extends State<PlayerPage> {
                       _showHudHint(_isPlaying ? '暂停' : '播放');
                     }
                   },
-                  allowHorizontalSeek:
-                      !widget.isLiveMode && _duration.inMilliseconds > 0,
+                  allowHorizontalSeek: _duration.inMilliseconds > 0,
                   currentPosition: _position,
                   totalDuration: _duration,
                   onHorizontalSeekCommit: (target) {
@@ -2408,43 +2606,73 @@ class _PlayerPageState extends State<PlayerPage> {
                 ),
               ),
 
-              // Buffering / Resolving indicator
-              if (_isResolving || (_isBuffering && _errorMessage.isEmpty))
-                IgnorePointer(
-                  child: Center(
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 20,
-                        vertical: 14,
-                      ),
-                      decoration: BoxDecoration(
-                        color: const Color(0xCC0A0B0E),
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(color: CupoColors.hairline),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2.2,
-                              color: CupoColors.red,
+              // Buffering / Resolving indicator (bottom-aligned, lifts above OSD bar & hides while dragging)
+              if (_isResolving ||
+                  (_isBuffering &&
+                      _errorMessage.isEmpty &&
+                      !_isDraggingSlider))
+                Positioned(
+                  left: 16,
+                  right: 16,
+                  bottom: _showOsd ? 132 : 24,
+                  child: SafeArea(
+                    top: false,
+                    child: Center(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 18,
+                          vertical: 10,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xCC0A0B0E),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: CupoColors.hairline),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2.2,
+                                color: CupoColors.red,
+                              ),
                             ),
-                          ),
-                          const SizedBox(width: 12),
-                          Text(
-                            _isResolving
-                                ? _resolvingHint
-                                : _bufferingStatusLabel,
-                            style: const TextStyle(
-                              color: CupoColors.textPrimary,
-                              fontSize: 13.5,
-                              fontWeight: FontWeight.w500,
+                            const SizedBox(width: 10),
+                            Flexible(
+                              child: Text(
+                                _isResolving
+                                    ? _resolvingHint
+                                    : _bufferingStatusLabel,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: CupoColors.textPrimary,
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
                             ),
-                          ),
-                        ],
+                            const SizedBox(width: 8),
+                            TextButton(
+                              onPressed: () {
+                                _liveConnectWatchdog?.cancel();
+                                Navigator.of(context).maybePop();
+                              },
+                              style: TextButton.styleFrom(
+                                foregroundColor: CupoColors.textSecondary,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 4,
+                                ),
+                                minimumSize: Size.zero,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              child: const Text('停止'),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
                   ),
@@ -2475,6 +2703,8 @@ class _PlayerPageState extends State<PlayerPage> {
                     ),
                   ),
                 ),
+
+              if (_isMobile) _buildMobileRightVolumeBar(),
 
               // Error / Cloud Auth Required card
               if (_errorMessage.isNotEmpty)
@@ -2676,6 +2906,38 @@ class _PlayerPageState extends State<PlayerPage> {
                 ),
                 const SizedBox(width: 8),
               ],
+              if (widget.isLiveMode && _currentLiveChannel != null) ...[
+                IconButton(
+                  onPressed: () async {
+                    final name = _currentLiveChannel!.name;
+                    final storage = widget.sourceManager.storage;
+                    if (!storage.isInitialized) return;
+                    final added =
+                        await storage.toggleFavoriteLiveChannel(name);
+                    if (!mounted) return;
+                    setState(() {});
+                    _showHudHint(added ? '已收藏：$name' : '已取消收藏：$name');
+                    _wakeOsd();
+                  },
+                  icon: Icon(
+                    widget.sourceManager.storage.isInitialized &&
+                            widget.sourceManager.storage.isFavoriteLiveChannel(
+                              _currentLiveChannel!.name,
+                            )
+                        ? Icons.star_rounded
+                        : Icons.star_border_rounded,
+                    color: widget.sourceManager.storage.isInitialized &&
+                            widget.sourceManager.storage.isFavoriteLiveChannel(
+                              _currentLiveChannel!.name,
+                            )
+                        ? CupoColors.gold
+                        : Colors.white,
+                    size: 22,
+                  ),
+                  tooltip: '收藏频道',
+                ),
+                const SizedBox(width: 4),
+              ],
               if (_qualityLabel.isNotEmpty)
                 InkWell(
                   onTap: _canSwitchQualityOrRoute
@@ -2744,7 +3006,7 @@ class _PlayerPageState extends State<PlayerPage> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (!widget.isLiveMode)
+              if (!widget.isLiveMode || _duration.inMilliseconds > 0)
                 Row(
                   children: [
                     Text(
@@ -2814,6 +3076,20 @@ class _PlayerPageState extends State<PlayerPage> {
                         color: Colors.white,
                       ),
                       tooltip: '下一集',
+                    ),
+                  if (_isMobile)
+                    IconButton(
+                      onPressed: _toggleMobileVolumeBar,
+                      icon: Icon(
+                        _mobileSystemVolume <= 0.01
+                            ? Icons.volume_off_rounded
+                            : (_mobileSystemVolume < 0.5
+                                ? Icons.volume_down_rounded
+                                : Icons.volume_up_rounded),
+                        size: 22,
+                        color: CupoColors.textPrimary,
+                      ),
+                      tooltip: '音量',
                     ),
                   if (_isDesktop) ...[
                     IconButton(
@@ -2891,7 +3167,21 @@ class _PlayerPageState extends State<PlayerPage> {
                               label: widget.isLiveMode ? '切台/换线' : '选集',
                               onTap: _showEpisodeOrChannelDrawer,
                             ),
-                            if (_isDesktop) ...[
+                            if (_isMobile)
+                    IconButton(
+                      onPressed: _toggleMobileVolumeBar,
+                      icon: Icon(
+                        _mobileSystemVolume <= 0.01
+                            ? Icons.volume_off_rounded
+                            : (_mobileSystemVolume < 0.5
+                                ? Icons.volume_down_rounded
+                                : Icons.volume_up_rounded),
+                        size: 22,
+                        color: CupoColors.textPrimary,
+                      ),
+                      tooltip: '音量',
+                    ),
+                  if (_isDesktop) ...[
                               const SizedBox(width: 6),
                               IconButton(
                                 onPressed: _toggleDesktopFullscreen,

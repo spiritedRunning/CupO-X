@@ -32,6 +32,7 @@ class StorageService {
   static const String _kLiveSourcesJson = 'cupox.live_sources_json';
   static const String _kWatchHistoryJson = 'cupox.watch_history_json';
   static const String _kFavoritesJson = 'cupox.favorites_json';
+  static const String _kFavoriteLiveChannels = 'cupox.favorite_live_channels';
   static const String _kSearchHistory = 'cupox.search_history';
   static const String _kQuarkCookie = 'cupox.quark_cookie';
   static const String _kUcCookie = 'cupox.uc_cookie';
@@ -379,6 +380,34 @@ class StorageService {
   }
 
   // ---------------------------------------------------------------------------
+  // Live Channel Favorites
+  // ---------------------------------------------------------------------------
+
+  List<String> getFavoriteLiveChannels() {
+    return List<String>.from(
+      _requirePrefs.getStringList(_kFavoriteLiveChannels) ?? const [],
+    );
+  }
+
+  bool isFavoriteLiveChannel(String channelName) {
+    final name = channelName.trim();
+    if (name.isEmpty) return false;
+    return getFavoriteLiveChannels().contains(name);
+  }
+
+  Future<bool> toggleFavoriteLiveChannel(String channelName) async {
+    final name = channelName.trim();
+    if (name.isEmpty) return false;
+    final list = getFavoriteLiveChannels();
+    final existed = list.remove(name);
+    if (!existed) {
+      list.insert(0, name);
+    }
+    await _requirePrefs.setStringList(_kFavoriteLiveChannels, list);
+    return !existed;
+  }
+
+  // ---------------------------------------------------------------------------
   // Search History (max 30)
   // ---------------------------------------------------------------------------
 
@@ -462,9 +491,10 @@ class StorageService {
   }
 
   /// Whether entering the Live tab automatically opens playback for the last
-  /// watched (or first) live channel. Defaults to `true`.
+  /// watched (or first) live channel. Defaults to `false` so browsing channels
+  /// never unexpectedly forces landscape playback.
   bool get liveAutoPlayOnEnter =>
-      _requirePrefs.getBool(_kLiveAutoPlayOnEnter) ?? true;
+      _requirePrefs.getBool(_kLiveAutoPlayOnEnter) ?? false;
 
   Future<void> setLiveAutoPlayOnEnter(bool enabled) async {
     await _requirePrefs.setBool(_kLiveAutoPlayOnEnter, enabled);

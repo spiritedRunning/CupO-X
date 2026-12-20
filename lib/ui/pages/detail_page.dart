@@ -7,6 +7,7 @@ import '../../core/cloud/pan_resolver.dart';
 import '../../core/models/media_meta.dart';
 import '../../core/models/playback_models.dart';
 import '../../core/models/vod_item.dart';
+import '../../core/sources/cms_source_engine.dart';
 import '../../core/sources/source_manager.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
@@ -384,8 +385,11 @@ class _DetailPageState extends State<DetailPage> {
     final indexed = item.playSources.asMap().entries.toList();
     int tierFor(PlaySource source) {
       final pan = _detectSourcePanProvider(source);
-      if (pan == null) return 1; // Direct HTTP / HLS immediately playable
-      return _routeNeedsCloudBinding(source) ? 2 : 0; // Bound pan routes #1!
+      if (pan == null) {
+        final rank = CmsSourceEngine.routePlayabilityRank(source);
+        return rank == 0 ? 1 : (rank == 1 ? 2 : 3);
+      }
+      return _routeNeedsCloudBinding(source) ? 4 : 0; // Bound pan routes #1!
     }
 
     indexed.sort((a, b) {

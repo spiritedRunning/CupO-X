@@ -377,6 +377,8 @@ private final class CupoPlayerControlsController: NSObject {
   private var suspendedForInactive = false
   private var willResignObserver: NSObjectProtocol?
   private var didBecomeActiveObserver: NSObjectProtocol?
+  private var volumeObserver: NSKeyValueObservation?
+  private var suppressVolumeCallbackUntil: Date = .distantPast
 
   init(messenger: FlutterBinaryMessenger) {
     self.channel = FlutterMethodChannel(
@@ -435,6 +437,28 @@ private final class CupoPlayerControlsController: NSObject {
     if let obs = didBecomeActiveObserver {
       NotificationCenter.default.removeObserver(obs)
       didBecomeActiveObserver = nil
+    }
+    volumeObserver?.invalidate()
+    volumeObserver = nil
+  }
+
+  private func installVolumeObserver() {
+    if volumeObserver != nil { return }
+    let session = AVAudioSession.sharedInstance()
+    do {
+      try session.setActive(true)
+    } catch {
+      // Non-fatal on restricted contexts.
+    }
+    volumeObserver = session.observe(\.outputVolume, options: [.new]) { [weak self] session, change in
+      DispatchQueue.main.async {
+        guard let self, self.sessionActive else { return }
+        if Date() < self.suppressVolumeCallbackUntil { return }
+        let vol = Double(change.newValue ?? session.outputVolume)
+        self.channel.invokeMethod("onSystemVolumeChanged", arguments: [
+          "volume": max(0.0, min(1.0, vol))
+        ])
+      }
     }
   }
 
@@ -508,6 +532,7 @@ private final class CupoPlayerControlsController: NSObject {
         self.savedSystemBrightness = self.activeScreen()?.brightness
         self.sessionCustomBrightness = nil
         self.installLifecycleObservers()
+        self.installVolumeObserver()
         _ = self.ensureHiddenVolumeView()
         result(nil)
       }
@@ -585,6 +610,7 @@ private final class CupoPlayerControlsController: NSObject {
           return
         }
         if let slider = self.findVolumeSlider(in: volumeView) {
+          self.suppressVolumeCallbackUntil = Date().addingTimeInterval(0.35)
           slider.setValue(clamped, animated: false)
           slider.sendActions(for: .valueChanged)
         }
@@ -598,7 +624,9 @@ private final class CupoPlayerControlsController: NSObject {
   deinit {
     let resignObs = willResignObserver
     let activeObs = didBecomeActiveObserver
+    let volObs = volumeObserver
     let view = hiddenVolumeView
+    volObs?.invalidate()
     if let resignObs {
       NotificationCenter.default.removeObserver(resignObs)
     }

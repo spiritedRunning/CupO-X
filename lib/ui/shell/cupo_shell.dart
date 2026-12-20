@@ -614,16 +614,82 @@ class _CupoShellState extends State<CupoShell> {
     }
     if (_isOpeningPlayer) return;
     _isOpeningPlayer = true;
+    var loadingDialogOpen = false;
     try {
       var target = item;
       if (target.playSources.isEmpty) {
-        try {
-          target = await widget.sourceManager.loadDetail(
-            item,
-            expandPanShares: true,
+        final hasSite =
+            widget.sourceManager.sites.any((s) => s.key == item.siteKey);
+        if (!hasSite) {
+          final clean = TitleCleaner.cleanTitle(item.title);
+          _searchTitle(
+            clean.isNotEmpty ? clean : item.title,
+            returnTab: _selectedIndex,
           );
+          return;
+        }
+        if (mounted) {
+          loadingDialogOpen = true;
+          unawaited(
+            showDialog<void>(
+              context: context,
+              barrierDismissible: false,
+              builder: (_) => PopScope(
+                canPop: false,
+                child: Center(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 20,
+                      vertical: 14,
+                    ),
+                    decoration: BoxDecoration(
+                      color: const Color(0xE614171F),
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(color: CupoColors.hairlineStrong),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2.2,
+                            color: CupoColors.red,
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Flexible(
+                          child: Text(
+                            '正在打开《${TitleCleaner.cleanTitle(item.title)}》...',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: CupoColors.textPrimary,
+                              fontSize: 13.5,
+                              decoration: TextDecoration.none,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ).whenComplete(() => loadingDialogOpen = false),
+          );
+        }
+        try {
+          target = await widget.sourceManager
+              .loadDetail(item, expandPanShares: true)
+              .timeout(const Duration(seconds: 12));
         } catch (_) {
-          // Fallback to detail page if fetch fails.
+          // Fallback to detail page if fetch fails or times out.
+        }
+        if (loadingDialogOpen && mounted) {
+          Navigator.of(context, rootNavigator: true).pop();
+          loadingDialogOpen = false;
         }
       }
       if (!mounted) return;

@@ -101,4 +101,21 @@ class PlayerDeviceControls {
       // Graceful silent fallback when channel is unavailable.
     }
   }
+
+  /// Registers a listener for native hardware volume button changes while a
+  /// playback session is active (e.g. iOS `AVAudioSession.outputVolume`).
+  void setSystemVolumeChangedHandler(ValueChanged<double>? handler) {
+    if (handler == null) {
+      _channel.setMethodCallHandler(null);
+      return;
+    }
+    _channel.setMethodCallHandler((call) async {
+      if (call.method == 'onSystemVolumeChanged' && call.arguments is Map) {
+        final raw = (call.arguments as Map)['volume'];
+        if (raw is num && raw.isFinite) {
+          handler(raw.toDouble().clamp(0.0, 1.0));
+        }
+      }
+    });
+  }
 }
