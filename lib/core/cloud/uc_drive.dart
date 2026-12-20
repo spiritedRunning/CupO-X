@@ -1,9 +1,10 @@
+import 'dart:math';
+
 import 'package:dio/dio.dart';
 
 import '../models/playback_models.dart';
 import '../utils/http_client.dart';
 import '../utils/title_cleaner.dart';
-import 'local_stream_proxy.dart';
 import 'quark_drive.dart';
 
 class UcDriveException implements Exception {
@@ -18,14 +19,16 @@ class UcDriveException implements Exception {
 /// recursive share video enumeration, `/CupO-X_Temp` auto-cleanup & save,
 /// and 4K lossless direct stream engine.
 class UcDriveEngine {
-  UcDriveEngine({HttpClient? httpClient}) : _http = httpClient ?? HttpClient();
+  UcDriveEngine({
+    HttpClient? httpClient,
+    this.transcodeRetryDelay = const Duration(milliseconds: 600),
+  }) : _http = httpClient ?? HttpClient();
 
   static const String tempFolderName = 'CupO-X_Temp';
   static const int _maxTempFiles = 8;
   static const int _maxDirDepth = 6;
   static const int _maxVisitedDirs = 40;
   static const String _referer = 'https://drive.uc.cn/';
-  static const String _origin = 'https://drive.uc.cn';
   static const String _pcUserAgent =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) uc-cloud-drive/2.5.20 Chrome/100.0.4896.160 '
@@ -40,7 +43,11 @@ class UcDriveEngine {
     caseSensitive: false,
   );
 
+  static const Duration _vipCacheTtl = Duration(minutes: 30);
+
   final HttpClient _http;
+  final Duration transcodeRetryDelay;
+  final Map<String, ({bool isVip, DateTime expiresAt})> _vipCache = {};
 
   static ({String pwdId, String passcode})? parseShareUrl(String url) {
     final match = _shareUrlRegex.firstMatch(url);
@@ -55,7 +62,6 @@ class UcDriveEngine {
   static Map<String, String> playbackHeadersFor(String cookie) => {
         'Cookie': cookie,
         'Referer': _referer,
-        'Origin': _origin,
         'User-Agent': _pcUserAgent,
       };
 
@@ -88,8 +94,7 @@ class UcDriveEngine {
     final data = memberJson['data'] as Map;
     final totalBytes = _toInt(data['total_capacity']);
     final usedBytes = _toInt(data['use_capacity']);
-    final memberType = (data['member_type'] ?? '').toString().toUpperCase();
-    final isVip = memberType.contains('VIP') || memberType.contains('SVIP');
+    final resolvedVip = QuarkDriveEngine.resolveVipMemberStatus(data);
     if (realNick.isEmpty) {
       realNick = (data['nickname'] ?? '').toString().trim();
     }
@@ -100,7 +105,8 @@ class UcDriveEngine {
       nickname: realNick.isNotEmpty ? realNick : 'UC 网盘用户',
       totalBytes: totalBytes,
       usedBytes: usedBytes,
-      isVip: isVip,
+      isVip: resolvedVip ?? false,
+      vipResolved: resolvedVip != null,
     );
   }
 
@@ -131,10 +137,40 @@ class UcDriveEngine {
         // Handled by parseVerifyResponse.
       }
 
-      return parseVerifyResponse(infoJson: infoJson, memberJson: memberJson);
+      final parsed = parseVerifyResponse(infoJson: infoJson, memberJson: memberJson);
+      if (parsed != null && parsed.vipResolved) {
+        _vipCache[QuarkDriveEngine.vipCacheKeyFor(trimmed)] = (
+          isVip: parsed.isVip,
+          expiresAt: DateTime.now().add(_vipCacheTtl),
+        );
+      }
+      return parsed;
     } catch (_) {
       return null;
     }
+  }
+
+  /// Resolves and caches (30 min) whether the UC Drive account for [cookie] is
+  /// VIP/SVIP. Returns `null` on error/timeout so VIP accounts stay on 4K.
+  Future<bool?> _resolveIsVipCached(String cookie) async {
+    final trimmed = cookie.trim();
+    if (trimmed.isEmpty) return null;
+    final key = QuarkDriveEngine.vipCacheKeyFor(trimmed);
+    final now = DateTime.now();
+    final cached = _vipCache[key];
+    if (cached != null && now.isBefore(cached.expiresAt)) {
+      return cached.isVip;
+    }
+    try {
+      final info = await verifyCookie(trimmed).timeout(
+        const Duration(seconds: 4),
+        onTimeout: () => null,
+      );
+      if (info != null && info.vipResolved) {
+        return info.isVip;
+      }
+    } catch (_) {}
+    return null;
   }
 
   // ---------------------------------------------------------------------------
@@ -377,53 +413,36 @@ class UcDriveEngine {
       }
     }
 
-    final results = await Future.wait<Object?>([
-      _fetchDownloadUrl(
-        savedFid: savedFid,
+    // Strictly serialize `file/download` before `v2/play` so rolling
+    // `Set-Cookie: __puus` is absorbed and locked onto `direct.headers` before
+    // `v2/play` runs (no concurrent __puus overwrite race).
+    final vipFuture = _resolveIsVipCached(activeCookie);
+    final direct = await _fetchDownloadUrl(
+      savedFid: savedFid,
+      title: fileName,
+      cookie: activeCookie,
+      onSetCookies: absorbSetCookies,
+    );
+    final isVip = await vipFuture;
+    final transcodedVariants = await _fetchPlayVariants(
+      savedFid: savedFid,
+      cookie: activeCookie,
+      onSetCookies: absorbSetCookies,
+      hasOriginalDirect: direct != null,
+      isVip: isVip,
+    );
+
+    try {
+      return QuarkDriveEngine.buildDualChannelStream(
         title: fileName,
-        cookie: activeCookie,
-        onSetCookies: absorbSetCookies,
-      ),
-      _fetchPlayVariants(
-        savedFid: savedFid,
-        cookie: activeCookie,
-        onSetCookies: absorbSetCookies,
-      ),
-    ]);
-    final direct = results[0] as PlayableStream?;
-    final transcodedVariants =
-        (results[1] as List<StreamVariant>?) ?? const <StreamVariant>[];
-
-    if (direct != null) {
-      final useProxy = !LocalStreamProxy.isPlaylistUrl(direct.url);
-      final variants = <StreamVariant>[
-        StreamVariant(
-          label: direct.qualityLabel.isNotEmpty ? direct.qualityLabel : '4K 原画',
-          url: direct.url,
-          headers: direct.headers,
-          useLocalProxy: useProxy,
-        ),
-        ...transcodedVariants,
-      ];
-      return direct.copyWith(
-        useLocalProxy: useProxy,
-        variants: variants,
+        isVip: isVip,
+        direct: direct,
+        transcodedVariants: transcodedVariants,
+        emptyErrorMessage: 'UC 网盘未能获取有效直链，请检查 Cookie 是否过期',
       );
+    } on QuarkDriveException catch (e) {
+      throw UcDriveException(e.message);
     }
-
-    if (transcodedVariants.isNotEmpty) {
-      final primary = transcodedVariants.first;
-      return PlayableStream(
-        url: primary.url,
-        headers: primary.headers,
-        title: fileName,
-        qualityLabel: primary.label,
-        variants: transcodedVariants,
-        useLocalProxy: primary.useLocalProxy,
-      );
-    }
-
-    throw const UcDriveException('UC 网盘未能获取有效直链，请检查 Cookie 是否过期');
   }
 
   static CloudShareFile? _matchShareFile(
@@ -710,6 +729,7 @@ class UcDriveEngine {
     Future<void> Function(List<String>? setCookies)? onSetCookies,
   }) async {
     const endpoints = [
+      'https://pc-api.uc.cn/1/clouddrive/file/download?pr=UCBrowser&fr=pc&uc_param_str=&entry=ft',
       'https://pc-api.uc.cn/1/clouddrive/file/download?pr=UCBrowser&fr=pc&uc_param_str=',
       'https://pc-api.uc.cn/1/clouddrive/file/v2/download?pr=UCBrowser&fr=pc&uc_param_str=',
     ];
@@ -755,68 +775,157 @@ class UcDriveEngine {
     required String savedFid,
     required String cookie,
     Future<void> Function(List<String>? setCookies)? onSetCookies,
+    bool hasOriginalDirect = false,
+    bool? isVip,
   }) async {
-    try {
-      final res = await _http.postResponse(
-        'https://pc-api.uc.cn/1/clouddrive/file/v2/play?pr=UCBrowser&fr=pc&uc_param_str=',
-        headers: playbackHeadersFor(cookie),
-        data: {
-          'fid': savedFid,
-          'resolutions': 'normal,low,high,super,2k,4k',
-          'supports': 'fmp4,m3u8',
-        },
-      );
-      if (onSetCookies != null) {
-        await onSetCookies(res.headers['set-cookie']);
-      }
-      final mergedCookie = HttpClient.mergeSetCookieHeaders(
-        res.headers['set-cookie'],
-        existingCookie: cookie,
-      );
-      final json = HttpClient.decodeLenientJson(res.data ?? '');
-      if (json is! Map || json['data'] is! Map) return const [];
-      final videoList = (json['data'] as Map)['video_list'];
-      if (videoList is! List || videoList.isEmpty) return const [];
+    var activeCookie = cookie;
 
-      const order = ['4k', '2k', 'super', 'high', 'normal', 'low'];
-      const labels = {
-        '4k': '4K 流畅',
-        '2k': '2K',
-        'super': '超清',
-        'high': '高清',
-        'normal': '标清',
-        'low': '流畅',
-      };
+    Future<({List<StreamVariant> variants, bool shouldRetry, bool isTranscodingInit})>
+        requestOnce({
+      required String endpoint,
+      required String supports,
+    }) async {
+      try {
+        final res = await _http.postResponse(
+          endpoint,
+          headers: playbackHeadersFor(activeCookie),
+          data: {
+            'fid': savedFid,
+            'resolutions': 'normal,low,high,super,2k,4k',
+            'supports': supports,
+          },
+        );
+        if (onSetCookies != null) {
+          await onSetCookies(res.headers['set-cookie']);
+        }
+        final mergedCookie = HttpClient.mergeSetCookieHeaders(
+          res.headers['set-cookie'],
+          existingCookie: activeCookie,
+        );
+        if (mergedCookie.isNotEmpty) {
+          activeCookie = mergedCookie;
+        }
+        final json = HttpClient.decodeLenientJson(res.data ?? '');
+        if (json is! Map) {
+          return (
+            variants: const <StreamVariant>[],
+            shouldRetry: false,
+            isTranscodingInit: false,
+          );
+        }
+        final code = _toInt(json['code']);
+        final msg = (json['message'] ?? '').toString().toLowerCase();
+        final isTranscodingInit =
+            code == 21002 || msg.contains('transcod') || msg.contains('转码');
+        final data = json['data'];
+        final videoList = data is Map ? data['video_list'] : null;
+        if (videoList is! List || videoList.isEmpty) {
+          return (
+            variants: const <StreamVariant>[],
+            shouldRetry: isTranscodingInit || _isApiOk(json),
+            isTranscodingInit: isTranscodingInit,
+          );
+        }
 
-      final variants = <StreamVariant>[];
-      final seenUrls = <String>{};
-      final headers = playbackHeadersFor(mergedCookie);
+        const order = ['4k', '2k', 'super', 'high', 'normal', 'low'];
+        const labels = {
+          '4k': '4K 流畅',
+          '2k': '2K',
+          'super': '超清',
+          'high': '高清',
+          'normal': '标清',
+          'low': '流畅',
+        };
 
-      for (final target in order) {
-        for (final entry in videoList) {
-          if (entry is! Map) continue;
-          final resTag = (entry['resolution'] ?? '').toString().toLowerCase();
-          final videoInfo = entry['video_info'];
-          final url = videoInfo is Map
-              ? (videoInfo['url'] ?? '').toString().trim()
-              : '';
-          if (resTag == target && url.isNotEmpty && seenUrls.add(url)) {
-            variants.add(
-              StreamVariant(
-                label: labels[target] ?? target.toUpperCase(),
-                url: url,
-                headers: headers,
-                useLocalProxy: false,
-              ),
-            );
-            break;
+        final variants = <StreamVariant>[];
+        final seenUrls = <String>{};
+        final headers = playbackHeadersFor(activeCookie);
+
+        for (final target in order) {
+          for (final entry in videoList) {
+            if (entry is! Map) continue;
+            final resTag = (entry['resolution'] ?? '').toString().toLowerCase();
+            final videoInfo = entry['video_info'];
+            final url = videoInfo is Map
+                ? (videoInfo['url'] ?? '').toString().trim()
+                : '';
+            if (resTag == target && url.isNotEmpty && seenUrls.add(url)) {
+              variants.add(
+                StreamVariant(
+                  label: labels[target] ?? target.toUpperCase(),
+                  url: url,
+                  headers: headers,
+                  useLocalProxy: true,
+                  isTranscoded: true,
+                ),
+              );
+              break;
+            }
           }
         }
+        return (
+          variants: variants,
+          shouldRetry: variants.isEmpty && (isTranscodingInit || _isApiOk(json)),
+          isTranscodingInit: isTranscodingInit,
+        );
+      } catch (_) {
+        return (
+          variants: const <StreamVariant>[],
+          shouldRetry: false,
+          isTranscodingInit: false,
+        );
       }
-      return variants;
-    } catch (_) {
-      return const [];
     }
+
+    const playUrl =
+        'https://pc-api.uc.cn/1/clouddrive/file/v2/play?pr=UCBrowser&fr=pc&uc_param_str=';
+    const projectUrl =
+        'https://pc-api.uc.cn/1/clouddrive/file/v2/play/project?pr=UCBrowser&fr=pc&uc_param_str=';
+
+    if (hasOriginalDirect) {
+      final first = await requestOnce(
+        endpoint: playUrl,
+        supports: 'fmp4,m3u8',
+      );
+      if (first.variants.isNotEmpty || isVip == true) {
+        return first.variants;
+      }
+      if (first.isTranscodingInit) {
+        if (transcodeRetryDelay > Duration.zero) {
+          final shortDelayMs = min(transcodeRetryDelay.inMilliseconds, 500);
+          await Future<void>.delayed(Duration(milliseconds: shortDelayMs));
+        }
+        final retry = await requestOnce(
+          endpoint: playUrl,
+          supports: 'fmp4,m3u8',
+        );
+        if (retry.variants.isNotEmpty) return retry.variants;
+      }
+      final projectRes = await requestOnce(
+        endpoint: projectUrl,
+        supports: 'fmp4_av,m3u8,dolby_vision',
+      );
+      return projectRes.variants;
+    }
+
+    for (var attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0 && transcodeRetryDelay > Duration.zero) {
+        final delayMs = transcodeRetryDelay.inMilliseconds + (attempt - 1) * 200;
+        await Future<void>.delayed(Duration(milliseconds: delayMs));
+      }
+      final res = await requestOnce(
+        endpoint: playUrl,
+        supports: 'fmp4,m3u8',
+      );
+      if (res.variants.isNotEmpty) return res.variants;
+      if (!res.shouldRetry) break;
+    }
+
+    final projectRes = await requestOnce(
+      endpoint: projectUrl,
+      supports: 'fmp4_av,m3u8,dolby_vision',
+    );
+    return projectRes.variants;
   }
 
   static String _readNestedString(Map<dynamic, dynamic> root, List<String> path) {

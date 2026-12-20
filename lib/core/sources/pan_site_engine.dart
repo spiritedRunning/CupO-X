@@ -48,6 +48,7 @@ class PanSiteEngine {
       'User-Agent': DohResolver.compatUserAgent,
     };
     final html = await _http.getTextWithDohBypass(url, headers: headers);
+    SearchRequest.current?.check();
     if (html.trim().length < 200) {
       return _http.getTextWithDohBypass(
         url,
@@ -317,7 +318,7 @@ class PanSiteEngine {
     String typeId, {
     String showUrl = '',
   }) async {
-    final cacheKey = '${site.key}:$typeId';
+    final cacheKey = '${site.sourceId}:$typeId';
     final cached = _filterCache[cacheKey];
     if (cached != null) return cached.groups;
 
@@ -371,7 +372,7 @@ class PanSiteEngine {
     final base = _normalizeOrigin(site.apiUrl);
     final hasFilters = filters != null && !filters.isEmpty;
     if (hasFilters) {
-      final cached = _filterCache['${site.key}:$typeId'];
+      final cached = _filterCache['${site.sourceId}:$typeId'];
       final preferSlash =
           cached?.usesSlashShow ?? !_isDefaultWoggLike(site);
       final showUrls = buildVodShowUrls(
@@ -492,7 +493,7 @@ class PanSiteEngine {
       ),
     ];
 
-    final learned = _preferredSearchRouteIndex[site.key];
+    final learned = _preferredSearchRouteIndex[site.sourceId];
     if (learned != null) {
       rawRoutes.sort((a, b) {
         if (a.routeIndex == learned) return -1;
@@ -522,25 +523,27 @@ class PanSiteEngine {
     final candidates = _buildSearchRouteCandidates(site, base, encoded, page);
 
     for (final candidate in candidates) {
+      SearchRequest.current?.check();
       if (onlyRouteIndex != null && candidate.routeIndex != onlyRouteIndex) {
         continue;
       }
       try {
         final html = await _fetchHtml(candidate.url, site);
+        SearchRequest.current?.check();
         final items = parseSearchHtml(html, site);
         final lower = html.toLowerCase();
         final looksValidHtml = lower.contains('<html') ||
             lower.contains('<body') ||
             lower.contains('vod');
         if (items.isNotEmpty) {
-          _preferredSearchRouteIndex[site.key] = candidate.routeIndex;
+          _preferredSearchRouteIndex[site.sourceId] = candidate.routeIndex;
           return (items: items, validRouteIndex: candidate.routeIndex);
         }
         // A valid 200 OK search HTML page with 0 items means this site's search
         // route works and genuinely has 0 hits for this keyword; stop trying
         // fallback 404 route templates.
         if (looksValidHtml) {
-          _preferredSearchRouteIndex[site.key] = candidate.routeIndex;
+          _preferredSearchRouteIndex[site.sourceId] = candidate.routeIndex;
           return (
             items: const <VodItem>[],
             validRouteIndex: candidate.routeIndex,
@@ -549,6 +552,7 @@ class PanSiteEngine {
       } on DohRouteNotFoundException {
         // Explicit 404/410 route miss — try next MacCMS search route.
       } on DioException catch (e) {
+        if (CancelToken.isCancel(e)) rethrow;
         final status = e.response?.statusCode ?? 0;
         if (status == 404 || status == 410) {
           // Route not found — try next MacCMS search route.
@@ -1123,6 +1127,7 @@ class PanSiteEngine {
     if (proxy == null || items.isEmpty) return items;
     final out = <VodItem>[];
     for (final item in items) {
+      SearchRequest.current?.check();
       out.add(await _maybeProxySingleItem(item, site));
     }
     return out;

@@ -10,6 +10,7 @@ import '../../core/sources/source_manager.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/cinema_backdrop.dart';
+import '../widgets/multi_repo_switcher_dialog.dart';
 import '../widgets/poster_card.dart';
 import '../widgets/tv_focusable.dart';
 
@@ -46,7 +47,7 @@ class BrowsePageState extends State<BrowsePage> {
 
   String _selectedTypeId = '';
   String _settledTypeId = '';
-  String _lastSiteKey = '';
+  String _lastSourceId = '';
   Timer? _settleTimer;
   Timer? _transientWindowTimer;
   bool _recentTransientSwitch = false;
@@ -352,10 +353,20 @@ class BrowsePageState extends State<BrowsePage> {
     return KeyEventResult.ignored;
   }
 
+  bool _visible = true;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final wasVisible = _visible;
+    _visible = TickerMode.valuesOf(context).enabled;
+    if (_visible && !wasVisible) _onManagerChanged();
+  }
+
   void _onManagerChanged() {
-    if (!mounted) return;
-    final activeKey = widget.sourceManager.activeSite?.key ?? '';
-    if (activeKey != _lastSiteKey) {
+    if (!mounted || !_visible) return;
+    final activeKey = widget.sourceManager.activeSourceId;
+    if (activeKey != _lastSourceId) {
       _syncSiteAndLoad();
     } else if (_selectedTypeId.isEmpty &&
         widget.sourceManager.homeData.categories.isNotEmpty) {
@@ -366,7 +377,10 @@ class BrowsePageState extends State<BrowsePage> {
   }
 
   void _syncSiteAndLoad() {
-    _lastSiteKey = widget.sourceManager.activeSite?.key ?? '';
+    _lastSourceId = widget.sourceManager.activeSourceId;
+    _filterSeq++;
+    _filters = const BrowseFilterSelection();
+    _filterOpen = false;
     _previewItem = null;
     _previewCategoryId = '';
     _previewMeta = null;
@@ -484,7 +498,7 @@ class BrowsePageState extends State<BrowsePage> {
     _settleTimer?.cancel();
     _transientWindowTimer?.cancel();
     _recentTransientSwitch = false;
-    _requestSeq++;
+    final request = ++_requestSeq;
     setState(() {
       _selectedTypeId = typeId;
       _settledTypeId = typeId;
@@ -493,7 +507,7 @@ class BrowsePageState extends State<BrowsePage> {
       _hasMore = true;
     });
     await _loadFiltersForCategory(matchedCat, preserveCompatibleFilters: true);
-    if (!mounted || _selectedTypeId != typeId) return;
+    if (!mounted || request != _requestSeq) return;
     await _loadNextPage(replaceExisting: true);
   }
 
@@ -577,6 +591,15 @@ class BrowsePageState extends State<BrowsePage> {
     } finally {
       if (mounted && seq == _requestSeq) setState(() => _isLoading = false);
     }
+  }
+
+  Future<void> _showMultiRepoSwitcher() async {
+    final msg = await showMultiRepoSwitcherDialog(
+      context,
+      sourceManager: widget.sourceManager,
+    );
+    if (!mounted || msg == null || msg.isEmpty) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
   void _onScroll() {
@@ -760,6 +783,27 @@ class BrowsePageState extends State<BrowsePage> {
                         },
                       ),
                     ),
+                    if (widget.sourceManager.isMultiRepo)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: CupoFocusPill(
+                          key: const ValueKey('browse_quick_switch_repo_btn'),
+                          label: '换仓',
+                          selected: false,
+                          autoSelectOnFocus: false,
+                          onKeyEvent: _handleTopBarKeyEvent,
+                          leading: const Icon(
+                            Icons.layers_rounded,
+                            size: 14,
+                            color: CupoColors.gold,
+                          ),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 11,
+                            vertical: 8,
+                          ),
+                          onSelect: _showMultiRepoSwitcher,
+                        ),
+                      ),
                     Padding(
                       padding: EdgeInsets.only(right: rightPad),
                       child: CupoFocusPill(

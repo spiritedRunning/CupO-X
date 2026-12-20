@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io' show Platform;
 
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -10,12 +10,16 @@ import '../../core/cloud/baidu_drive.dart';
 import '../../core/cloud/quark_drive.dart';
 import '../../core/models/site_config.dart';
 import '../../core/player/player_aspect_mode.dart';
+import '../../core/sources/catpaw_bundle_host.dart';
 import '../../core/sources/lan_push_server.dart';
 import '../../core/sources/source_manager.dart';
+import '../../core/sources/subscription_loader.dart';
 import '../../core/storage/storage_service.dart';
 import '../../core/update/update_service.dart';
+import '../../core/utils/http_client.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/lan_push_qr_dialog.dart';
+import '../widgets/multi_repo_switcher_dialog.dart';
 import '../widgets/tv_focusable.dart';
 
 /// Complete Cinema Settings Page:
@@ -33,6 +37,25 @@ class SettingsPage extends StatefulWidget {
 
   final SourceManager sourceManager;
 
+  /// Resolves the subscription URL to submit from the settings text field:
+  /// when the user leaves the masked echo (`https://user:***@host/...`)
+  /// untouched, preserves [persistedRealUrl] so embedded credentials are not
+  /// lost and plaintext passwords are never displayed on screen.
+  @visibleForTesting
+  static String resolveSubmittedSubscriptionUrl({
+    required String inputText,
+    required String persistedRealUrl,
+  }) {
+    final trimmedInput = inputText.trim();
+    final trimmedPersisted = persistedRealUrl.trim();
+    if (trimmedInput.isEmpty) return '';
+    if (trimmedPersisted.isNotEmpty &&
+        trimmedInput == HttpClient.maskUserInfoForDisplay(trimmedPersisted)) {
+      return trimmedPersisted;
+    }
+    return trimmedInput;
+  }
+
   @override
   State<SettingsPage> createState() => _SettingsPageState();
 }
@@ -42,7 +65,9 @@ class _SettingsPageState extends State<SettingsPage> {
   final TextEditingController _tmdbController = TextEditingController();
   final FocusNode _settingsRootFocus = FocusNode(debugLabel: 'SettingsRoot');
 
+  String _persistedSubscriptionUrl = '';
   bool _isImporting = false;
+  bool _isRefreshingRepo = false;
   CloudAccountInfo? _quarkAccount;
   CloudAccountInfo? _ucAccount;
   CloudAccountInfo? _baiduAccount;
@@ -51,12 +76,18 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _checkingBaidu = false;
   int _metaCacheCount = 0;
 
+  void _syncSubscriptionUrlField(String realUrl) {
+    final trimmed = realUrl.trim();
+    _persistedSubscriptionUrl = trimmed;
+    _subUrlController.text = HttpClient.maskUserInfoForDisplay(trimmed);
+  }
+
   @override
   void initState() {
     super.initState();
     final storage = widget.sourceManager.storage;
     if (storage.isInitialized) {
-      _subUrlController.text = storage.subscriptionUrl;
+      _syncSubscriptionUrlField(storage.subscriptionUrl);
       _tmdbController.text = storage.tmdbToken;
       _loadAsyncStatuses();
     }
@@ -157,7 +188,15 @@ class _SettingsPageState extends State<SettingsPage> {
   // ---------------------------------------------------------------------------
 
   Future<void> _importSubscription() async {
-    final url = _subUrlController.text.trim();
+    final persisted = _persistedSubscriptionUrl.isNotEmpty
+        ? _persistedSubscriptionUrl
+        : (widget.sourceManager.storage.isInitialized
+            ? widget.sourceManager.storage.subscriptionUrl
+            : '');
+    final url = SettingsPage.resolveSubmittedSubscriptionUrl(
+      inputText: _subUrlController.text,
+      persistedRealUrl: persisted,
+    );
     if (url.isEmpty) {
       _toast('请先输入订阅或站源 URL');
       return;
@@ -166,15 +205,31 @@ class _SettingsPageState extends State<SettingsPage> {
     try {
       final res = await widget.sourceManager.importSubscription(url);
       if (!mounted) return;
-      final msg =
-          '导入 ${res.sites.length} 个跨平台站源，已跳过 ${res.skippedJarCount} 个安卓 .jar 站源'
-          '${res.lives.isNotEmpty ? '，同步 ${res.lives.length} 个直播源' : ''}';
-      _toast(msg);
-      if (res.sites.isNotEmpty) {
-        unawaited(widget.sourceManager.loadHome(forceRefresh: true));
+      _syncSubscriptionUrlField(
+        widget.sourceManager.storage.isInitialized
+            ? widget.sourceManager.storage.subscriptionUrl
+            : url,
+      );
+      final multi = res.multiRepo;
+      if (multi != null && multi.isMultiRepo) {
+        if (res.sites.isEmpty && res.lives.isEmpty) {
+          final hint = res.isAndroidJarOnly
+              ? SubscriptionLoader.kAndroidJarOnlyMessage
+              : '默认线路暂不可用，请点击「切换线路 / 仓库」选择其他线路';
+          _toast('已保存多仓列表，未启用新站（共 ${multi.totalOptionCount} 条线路），$hint');
+        } else {
+          _toast(
+            '已加载多仓「${multi.displayLabel}」（共 ${multi.totalOptionCount} 条线路），${res.loadSummary}',
+          );
+        }
+      } else if (res.isAndroidJarOnly) {
+        _toast(SubscriptionLoader.kAndroidJarOnlyMessage);
+      } else {
+        final msg = res.usable ? res.loadSummary : (res.warnings.firstOrNull ?? '未发现可用站源');
+        _toast(msg);
       }
     } catch (e) {
-      if (mounted) _toast('导入失败：$e');
+      if (mounted) _toast('导入失败：${HttpClient.redactCredentialsInText('$e')}');
     } finally {
       if (mounted) setState(() => _isImporting = false);
     }
@@ -187,14 +242,44 @@ class _SettingsPageState extends State<SettingsPage> {
     );
     if (!mounted || result == null) return;
 
+    final rawUrl = result.url.trim();
+    final isBundleCandidate = CatPawBundleHost.isJsMd5Url(rawUrl) ||
+        ((result.type == SiteType.catvodJs ||
+                SubscriptionLoader.isJsPath(rawUrl)) &&
+            CatPawBundleHost.isLikelyBundleEntryFilename(rawUrl));
+
+    if (isBundleCandidate) {
+      setState(() => _isImporting = true);
+      try {
+        final imported = await widget.sourceManager.importSubscription(rawUrl);
+        if (!mounted) return;
+        _syncSubscriptionUrlField(widget.sourceManager.storage.subscriptionUrl);
+        _toast('已自动解析聚合猫源，导入 ${imported.sites.length} 个站源');
+      } catch (e) {
+        if (mounted) {
+          _toast('添加猫源失败：${HttpClient.redactCredentialsInText('$e')}');
+        }
+      } finally {
+        if (mounted) setState(() => _isImporting = false);
+      }
+      return;
+    }
+
+    final effectiveType = SubscriptionLoader.isJsPath(rawUrl)
+        ? SiteType.catvodJs
+        : result.type;
     final site = widget.sourceManager.subscriptionLoader.buildCustomSite(
-      name: result.name.isNotEmpty ? result.name : result.url,
-      apiUrl: result.url,
-      type: result.type,
+      name: result.name.isNotEmpty
+          ? result.name
+          : HttpClient.stripUserInfoForDisplay(rawUrl),
+      apiUrl: rawUrl,
+      type: effectiveType,
     );
     await widget.sourceManager.addCustomSite(site);
     await widget.sourceManager.setActiveSite(site.key);
-    _toast('已添加站源「${site.name}」');
+    if (mounted) {
+      _toast('已添加站源「${site.name}」');
+    }
   }
 
   Future<void> _showAddLiveDialog() async {
@@ -221,7 +306,7 @@ class _SettingsPageState extends State<SettingsPage> {
         if (!mounted || !result.ok) return;
         final storage = widget.sourceManager.storage;
         if (payload.type == LanPushType.subscriptionUrl) {
-          _subUrlController.text = storage.subscriptionUrl;
+          _syncSubscriptionUrlField(storage.subscriptionUrl);
         } else if (payload.type == LanPushType.tmdbToken) {
           _tmdbController.text = storage.tmdbToken;
         } else if (payload.type == LanPushType.quarkCookie ||
@@ -229,9 +314,46 @@ class _SettingsPageState extends State<SettingsPage> {
           unawaited(_loadAsyncStatuses());
         }
         setState(() {});
-        _toast('扫码推送成功：${result.message}');
+        _toast('扫码推送成功：${HttpClient.redactCredentialsInText(result.message)}');
       },
     );
+  }
+
+  Future<void> _openMultiRepoSwitcher() async {
+    final msg = await showMultiRepoSwitcherDialog(
+      context,
+      sourceManager: widget.sourceManager,
+    );
+    if (!mounted) return;
+    if (msg != null && msg.isNotEmpty) {
+      _toast(msg);
+    }
+  }
+
+  Future<void> _refreshMultiRepoSubscription() async {
+    if (_isRefreshingRepo || _isImporting) return;
+    setState(() => _isRefreshingRepo = true);
+    try {
+      final res = await widget.sourceManager.refreshSubscription();
+      if (!mounted) return;
+      if (res == null) {
+        _toast('当前未保存外层多仓地址，无法远程刷新');
+      } else if (res.isAndroidJarOnly) {
+        _toast(SubscriptionLoader.kAndroidJarOnlyMessage);
+      } else if (!res.usable) {
+        _toast('刷新失败，保留原站源。${res.warnings.firstOrNull ?? ''}');
+      } else {
+        final label = res.multiRepo?.displayLabel ?? '';
+        final prefix = label.isNotEmpty ? '多仓「$label」已刷新，' : '订阅已刷新，';
+        _toast('$prefix${res.loadSummary}');
+      }
+    } catch (e) {
+      if (mounted) {
+        _toast('刷新多仓失败：${HttpClient.redactCredentialsInText('$e')}');
+      }
+    } finally {
+      if (mounted) setState(() => _isRefreshingRepo = false);
+    }
   }
 
   Future<void> _showPasteJsonImportDialog() async {
@@ -241,23 +363,37 @@ class _SettingsPageState extends State<SettingsPage> {
     );
     if (!mounted || rawJson == null || rawJson.trim().isEmpty) return;
 
+    setState(() => _isImporting = true);
     try {
-      final res = widget.sourceManager.subscriptionLoader
-          .parseSubscriptionText(rawJson.trim());
+      final res =
+          await widget.sourceManager.importSubscriptionText(rawJson.trim());
+      if (!mounted) return;
+      _syncSubscriptionUrlField(widget.sourceManager.storage.subscriptionUrl);
+      final multi = res.multiRepo;
       if (res.sites.isEmpty && res.lives.isEmpty) {
-        _toast('导入失败：JSON 中未识别到有效站源或直播源');
+        if (multi != null && multi.isMultiRepo) {
+          final hint = res.isAndroidJarOnly
+              ? SubscriptionLoader.kAndroidJarOnlyMessage
+              : '默认线路暂不可用，请点击「切换线路 / 仓库」选择其他线路';
+          _toast('已保存多仓列表，未启用新站（共 ${multi.totalOptionCount} 条线路），$hint');
+        } else if (res.isAndroidJarOnly) {
+          _toast(SubscriptionLoader.kAndroidJarOnlyMessage);
+        } else {
+          _toast('导入失败：JSON 中未识别到有效站源或直播源');
+        }
         return;
       }
-      await widget.sourceManager.applySubscriptionResult(res);
-      if (!mounted) return;
-      if (res.sites.isNotEmpty) {
-        unawaited(widget.sourceManager.loadHome(forceRefresh: true));
+      if (multi != null && multi.isMultiRepo) {
+        _toast(
+          '已导入多仓「${multi.displayLabel}」（共 ${multi.totalOptionCount} 条线路），${res.loadSummary}',
+        );
+      } else {
+        _toast(res.loadSummary);
       }
-      final skipNote =
-          res.skippedJarCount > 0 ? '（已跳过 ${res.skippedJarCount} 个安卓 .jar 站源）' : '';
-      _toast('已导入 ${res.sites.length} 个站源、${res.lives.length} 个直播源$skipNote');
     } catch (e) {
-      if (mounted) _toast('JSON 导入失败：$e');
+      if (mounted) _toast('JSON 导入失败：${HttpClient.redactCredentialsInText('$e')}');
+    } finally {
+      if (mounted) setState(() => _isImporting = false);
     }
   }
 
@@ -454,6 +590,7 @@ class _SettingsPageState extends State<SettingsPage> {
     final isWide = CupoBreakpoints.isWide(context);
     final storage = widget.sourceManager.storage;
     final initialized = storage.isInitialized;
+    final sync = widget.sourceManager.lanHistorySync;
     final sites = widget.sourceManager.sites;
     final activeKey = widget.sourceManager.activeSite?.key ?? '';
     final lives = widget.sourceManager.liveSources;
@@ -506,7 +643,8 @@ class _SettingsPageState extends State<SettingsPage> {
                 // 1. Subscription & Sites
                 _SettingsSection(
                   title: '站源与订阅',
-                  subtitle: '支持 TVBox JSON 订阅、网盘目录站 (panHtml) 与苹果 CMS JSON/XML',
+                  subtitle:
+                      '支持 TVBox 单/多仓 JSON (urls / storeHouse)、CatVodOpen 猫源 (.js)、网盘目录站与苹果 CMS',
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -516,7 +654,7 @@ class _SettingsPageState extends State<SettingsPage> {
                             child: CupoTvTextField(
                               controller: _subUrlController,
                               decoration: const InputDecoration(
-                                hintText: '输入 TVBox JSON 订阅 URL 或单站地址（按确定编辑）',
+                                hintText: '输入订阅 URL（支持 index.js.md5 / .js / JSON / user:pass@）',
                                 prefixIcon: Icon(
                                   Icons.link_rounded,
                                   color: CupoColors.textSecondary,
@@ -569,6 +707,13 @@ class _SettingsPageState extends State<SettingsPage> {
                         ),
                       ],
                     ),
+                    if (widget.sourceManager.isMultiRepo &&
+                        widget.sourceManager.multiRepoConfig != null) ...[
+                      const SizedBox(height: 14),
+                      _buildMultiRepoBanner(
+                        widget.sourceManager.multiRepoConfig!,
+                      ),
+                    ],
                     if (sites.isNotEmpty) ...[
                       const SizedBox(height: 16),
                       Text(
@@ -603,11 +748,15 @@ class _SettingsPageState extends State<SettingsPage> {
                               Icon(
                                 site.isPanSite
                                     ? Icons.cloud_done_rounded
-                                    : Icons.dns_outlined,
+                                    : (site.isCatvodJs
+                                        ? Icons.code_rounded
+                                        : Icons.dns_outlined),
                                 size: 18,
                                 color: site.isPanSite
                                     ? CupoColors.gold
-                                    : CupoColors.textSecondary,
+                                    : (site.isCatvodJs
+                                        ? const Color(0xFF38BDF8)
+                                        : CupoColors.textSecondary),
                               ),
                               const SizedBox(width: 10),
                               Expanded(
@@ -623,7 +772,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                       ),
                                     ),
                                     Text(
-                                      '${site.type.name} · ${site.apiUrl}',
+                                      '${site.type.name} · ${HttpClient.maskUserInfoForDisplay(site.apiUrl)}',
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: const TextStyle(
@@ -929,6 +1078,43 @@ class _SettingsPageState extends State<SettingsPage> {
                         if (mounted) setState(() {});
                       },
                     ),
+                    const SizedBox(height: 8),
+                    ListenableBuilder(
+                      listenable: sync,
+                      builder: (context, _) {
+                        final enabled = initialized && storage.lanHistorySyncEnabled;
+                        final count = sync.onlinePeerCount;
+                        return Row(children: [
+                          Expanded(
+                            child: _TvSwitchTile(
+                              title: '局域网自动同步观看进度',
+                              subtitle: !enabled
+                                  ? '同 Wi-Fi 下自动双向同步观影历史与续播进度'
+                                  : count == 0
+                                      ? '等待发现同 Wi-Fi 设备'
+                                      : '已发现 $count 台局域网设备',
+                              value: enabled,
+                              onChanged: sync.setEnabled,
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: !enabled || sync.isSyncing
+                                ? null
+                                : () async {
+                                    await sync.start();
+                                    final synced = await sync.syncNow();
+                                    if (!mounted) return;
+                                    _toast(synced > 0
+                                        ? '已同步 $synced 台设备'
+                                        : sync.onlinePeerCount == 0
+                                            ? '等待发现同 Wi-Fi 设备'
+                                            : '同步未成功，请检查网络');
+                                  },
+                            child: Text(sync.isSyncing ? '同步中' : '立即同步'),
+                          ),
+                        ]);
+                      },
+                    ),
                     const SizedBox(height: 10),
                     Row(
                       crossAxisAlignment: CrossAxisAlignment.center,
@@ -1061,6 +1247,43 @@ class _SettingsPageState extends State<SettingsPage> {
     }
   }
 
+  Widget _downloadLabel(UpdateService updater, bool isAndroid) =>
+      ValueListenableBuilder<double>(
+        valueListenable: updater.progress,
+        builder: (_, _, _) =>
+            Text(_installUpdateButtonLabel(updater, isAndroid)),
+      );
+
+  Widget _downloadStatus(UpdateService updater, {required bool banner}) =>
+      ValueListenableBuilder<double>(
+        valueListenable: updater.progress,
+        builder: (_, progress, _) => Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            LinearProgressIndicator(
+              value: updater.status == UpdateActionStatus.verifying
+                  ? null
+                  : progress.clamp(0.0, 1.0),
+              color: CupoColors.red,
+              backgroundColor:
+                  Colors.white.withValues(alpha: banner ? 0.14 : 0.12),
+            ),
+            SizedBox(height: banner ? 5 : 6),
+            Text(
+              updater.status == UpdateActionStatus.verifying
+                  ? '正在校验安装包 SHA-256 完整性...'
+                  : '下载进度 ${(progress * 100).round()}%'
+                      '${updater.totalBytes > 0 ? ' (${(updater.downloadedBytes / (1024 * 1024)).toStringAsFixed(1)} / ${(updater.totalBytes / (1024 * 1024)).toStringAsFixed(1)} MB)' : ''}',
+              style: TextStyle(
+                color: banner ? CupoColors.textPrimary : CupoColors.textMuted,
+                fontSize: 11.5,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
+        ),
+      );
+
   String _installUpdateButtonLabel(UpdateService updater, bool isAndroid) {
     if (updater.status == UpdateActionStatus.downloading) {
       return '下载中 ${(updater.downloadProgress * 100).round()}%';
@@ -1072,6 +1295,128 @@ class _SettingsPageState extends State<SettingsPage> {
       return '已授权，立即安装';
     }
     return isAndroid ? '立即更新' : '前往下载新版';
+  }
+
+  Widget _buildMultiRepoBanner(MultiRepoConfig multiRepo) {
+    final countSummary = multiRepo.hasStoreHouses
+        ? (multiRepo.routes.isNotEmpty
+            ? '${multiRepo.storeHouses.length} 个仓库 · ${multiRepo.routes.length} 条线路'
+            : '共 ${multiRepo.storeHouses.length} 个仓库')
+        : '共 ${multiRepo.routes.length} 条线路';
+    final maskedRoot = multiRepo.rootUrl.trim().isNotEmpty
+        ? HttpClient.maskUserInfoForDisplay(multiRepo.rootUrl)
+        : '';
+
+    return Container(
+      key: const ValueKey('settings_multi_repo_card'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            CupoColors.gold.withValues(alpha: 0.14),
+            CupoColors.surfaceElevated,
+          ],
+        ),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: CupoColors.gold.withValues(alpha: 0.45),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(
+                Icons.layers_rounded,
+                size: 19,
+                color: CupoColors.gold,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '当前多仓线路：${multiRepo.displayLabel}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: CupoColors.textPrimary,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 8,
+                  vertical: 2.5,
+                ),
+                decoration: BoxDecoration(
+                  color: CupoColors.gold.withValues(alpha: 0.2),
+                  borderRadius: BorderRadius.circular(7),
+                ),
+                child: Text(
+                  countSummary,
+                  style: const TextStyle(
+                    color: CupoColors.gold,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (maskedRoot.isNotEmpty) ...[
+            const SizedBox(height: 5),
+            Text(
+              '多仓主地址：$maskedRoot',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                color: CupoColors.textMuted,
+                fontSize: 11.5,
+              ),
+            ),
+          ],
+          const SizedBox(height: 11),
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            children: [
+              CupoTvActionButton(
+                key: const ValueKey('settings_switch_repo_btn'),
+                variant: CupoTvActionButtonVariant.primary,
+                icon: Icons.swap_horiz_rounded,
+                label: '切换线路 / 仓库',
+                ensureVisibleOnFocus: true,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 9,
+                ),
+                onPressed: _openMultiRepoSwitcher,
+              ),
+              if (multiRepo.rootUrl.trim().isNotEmpty)
+                CupoTvActionButton(
+                  key: const ValueKey('settings_refresh_repo_btn'),
+                  variant: CupoTvActionButtonVariant.secondary,
+                  icon: Icons.refresh_rounded,
+                  label: _isRefreshingRepo ? '正在刷新...' : '刷新订阅',
+                  ensureVisibleOnFocus: true,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 9,
+                  ),
+                  onPressed:
+                      _isRefreshingRepo ? null : _refreshMultiRepoSubscription,
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
   }
 
   Widget _buildTopUpdateBanner() {
@@ -1160,25 +1505,7 @@ class _SettingsPageState extends State<SettingsPage> {
           ],
           if (showProgress) ...[
             const SizedBox(height: 10),
-            LinearProgressIndicator(
-              value: updater.status == UpdateActionStatus.verifying
-                  ? null
-                  : updater.downloadProgress.clamp(0.0, 1.0),
-              color: CupoColors.red,
-              backgroundColor: Colors.white.withValues(alpha: 0.14),
-            ),
-            const SizedBox(height: 5),
-            Text(
-              updater.status == UpdateActionStatus.verifying
-                  ? '正在校验安装包 SHA-256 完整性...'
-                  : '下载进度 ${(updater.downloadProgress * 100).round()}%'
-                      '${updater.totalBytes > 0 ? ' (${(updater.downloadedBytes / (1024 * 1024)).toStringAsFixed(1)} / ${(updater.totalBytes / (1024 * 1024)).toStringAsFixed(1)} MB)' : ''}',
-              style: const TextStyle(
-                color: CupoColors.textPrimary,
-                fontSize: 11.5,
-                fontFeatures: [FontFeature.tabularFigures()],
-              ),
-            ),
+            _downloadStatus(updater, banner: true),
           ],
           const SizedBox(height: 12),
           Wrap(
@@ -1205,7 +1532,7 @@ class _SettingsPageState extends State<SettingsPage> {
                             : Icons.open_in_new_rounded,
                         size: 17,
                       ),
-                label: Text(_installUpdateButtonLabel(updater, isAndroid)),
+                label: _downloadLabel(updater, isAndroid),
               ),
             ],
           ),
@@ -1357,25 +1684,7 @@ class _SettingsPageState extends State<SettingsPage> {
               ],
               if (showProgress) ...[
                 const SizedBox(height: 10),
-                LinearProgressIndicator(
-                  value: updater.status == UpdateActionStatus.verifying
-                      ? null
-                      : updater.downloadProgress.clamp(0.0, 1.0),
-                  color: CupoColors.red,
-                  backgroundColor: Colors.white.withValues(alpha: 0.12),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  updater.status == UpdateActionStatus.verifying
-                      ? '正在校验安装包 SHA-256 完整性...'
-                      : '下载进度 ${(updater.downloadProgress * 100).round()}%'
-                          '${updater.totalBytes > 0 ? ' (${(updater.downloadedBytes / (1024 * 1024)).toStringAsFixed(1)} / ${(updater.totalBytes / (1024 * 1024)).toStringAsFixed(1)} MB)' : ''}',
-                  style: const TextStyle(
-                    color: CupoColors.textMuted,
-                    fontSize: 11.5,
-                    fontFeatures: [FontFeature.tabularFigures()],
-                  ),
-                ),
+                _downloadStatus(updater, banner: false),
               ],
               const SizedBox(height: 12),
               Wrap(
@@ -1423,7 +1732,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                   : Icons.open_in_new_rounded,
                               size: 17,
                             ),
-                      label: Text(_installUpdateButtonLabel(updater, isAndroid)),
+                      label: _downloadLabel(updater, isAndroid),
                     ),
                 ],
               ),
@@ -2096,9 +2405,7 @@ class _BaiduQrLoginDialogState extends State<_BaiduQrLoginDialog> {
             Navigator.of(context).pop(),
         const SingleActivator(LogicalKeyboardKey.browserBack): () =>
             Navigator.of(context).pop(),
-        const SingleActivator(LogicalKeyboardKey.enter): () =>
-            Navigator.of(context).pop(),
-        const SingleActivator(LogicalKeyboardKey.select): () =>
+        const SingleActivator(LogicalKeyboardKey.goBack): () =>
             Navigator.of(context).pop(),
       },
       child: AlertDialog(
@@ -2231,11 +2538,20 @@ class _AddSiteDialogState extends State<_AddSiteDialog> {
               controller: _urlCtrl,
               decoration: InputDecoration(
                 labelText: '站源地址 / API URL',
-                hintText: 'https://...',
+                hintText: 'https://...（支持 .js / index.js.md5 / CMS / 网盘站）',
                 errorText: _errorText.isNotEmpty ? _errorText : null,
               ),
-              onChanged: (_) {
-                if (_errorText.isNotEmpty) setState(() => _errorText = '');
+              onChanged: (value) {
+                final trimmed = value.trim();
+                final looksJs = CatPawBundleHost.isJsMd5Url(trimmed) ||
+                    SubscriptionLoader.isJsPath(trimmed);
+                if (_errorText.isNotEmpty ||
+                    (looksJs && _selectedType != SiteType.catvodJs)) {
+                  setState(() {
+                    _errorText = '';
+                    if (looksJs) _selectedType = SiteType.catvodJs;
+                  });
+                }
               },
             ),
             const SizedBox(height: 14),
@@ -2253,6 +2569,7 @@ class _AddSiteDialogState extends State<_AddSiteDialog> {
               children: [
                 for (final entry in const [
                   (SiteType.panHtml, '网盘目录站 (panHtml)'),
+                  (SiteType.catvodJs, '猫源 JS (CatVodOpen)'),
                   (SiteType.cmsJson, '苹果 CMS JSON'),
                   (SiteType.cmsXml, '苹果 CMS XML'),
                 ])

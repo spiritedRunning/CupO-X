@@ -140,6 +140,12 @@ abstract final class LiveChannelNavigator {
     return null;
   }
 
+  static bool isMenuKey(LogicalKeyboardKey key) =>
+      key == LogicalKeyboardKey.contextMenu ||
+      key == LogicalKeyboardKey.info ||
+      key == LogicalKeyboardKey.tvContentsMenu ||
+      key == LogicalKeyboardKey.mediaTopMenu;
+
   static bool _isOsdTraversalOrActivateKey(LogicalKeyboardKey key) =>
       key == LogicalKeyboardKey.arrowLeft ||
       key == LogicalKeyboardKey.arrowRight ||
@@ -171,12 +177,14 @@ abstract final class LiveChannelNavigator {
     if (drawerOpen) return LiveRemoteAction.ignored;
 
     if (errorVisible) {
+      if (isMenuKey(key)) return LiveRemoteAction.openDrawer;
       if (key == LogicalKeyboardKey.channelUp) return LiveRemoteAction.zapPrev;
       if (key == LogicalKeyboardKey.channelDown) {
         return LiveRemoteAction.zapNext;
       }
       if (key == LogicalKeyboardKey.escape ||
-          key == LogicalKeyboardKey.browserBack) {
+          key == LogicalKeyboardKey.browserBack ||
+          key == LogicalKeyboardKey.goBack) {
         return LiveRemoteAction.back;
       }
       return LiveRemoteAction.ignored;
@@ -213,7 +221,8 @@ abstract final class LiveChannelNavigator {
         key == LogicalKeyboardKey.enter ||
         key == LogicalKeyboardKey.numpadEnter ||
         key == LogicalKeyboardKey.gameButtonA ||
-        key == LogicalKeyboardKey.arrowLeft) {
+        key == LogicalKeyboardKey.arrowLeft ||
+        isMenuKey(key)) {
       return LiveRemoteAction.openDrawer;
     }
     if (key == LogicalKeyboardKey.arrowRight) {

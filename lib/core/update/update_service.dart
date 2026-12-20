@@ -4,13 +4,14 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
-import 'package:flutter/foundation.dart' show ChangeNotifier, kIsWeb;
+import 'package:flutter/foundation.dart'
+    show ChangeNotifier, ValueListenable, ValueNotifier, kIsWeb;
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
 /// Current compiled app version metadata (kept in sync with `pubspec.yaml`).
-const String kAppVersion = '1.0.21';
-const int kAppBuildNumber = 21;
+const String kAppVersion = '1.0.29';
+const int kAppBuildNumber = 30;
 
 /// Public community GitHub acceleration mirror or direct origin node.
 class UpdateMirrorNode {
@@ -345,7 +346,15 @@ class UpdateService extends ChangeNotifier {
   bool _hasCheckedOnce = false;
   bool _isChecking = false;
   bool _isDownloading = false;
-  double _downloadProgress = 0.0;
+  final _progress = ValueNotifier<double>(0);
+  ValueListenable<double> get progress => _progress;
+
+  @override
+  void dispose() {
+    _progress.dispose();
+    super.dispose();
+  }
+
   int _downloadedBytes = 0;
   int _totalBytes = 0;
   String _activeChannelLabel = '';
@@ -364,7 +373,7 @@ class UpdateService extends ChangeNotifier {
       _status == UpdateActionStatus.checking ||
       _status == UpdateActionStatus.downloading ||
       _status == UpdateActionStatus.verifying;
-  double get downloadProgress => _downloadProgress;
+  double get downloadProgress => _progress.value;
   int get downloadedBytes => _downloadedBytes;
   int get totalBytes => _totalBytes;
   String get activeChannelLabel => _activeChannelLabel;
@@ -934,7 +943,7 @@ class UpdateService extends ChangeNotifier {
 
       _status = UpdateActionStatus.verifying;
       _statusMessage = '正在获取 SHA-256 校验摘要...';
-      _downloadProgress = 0;
+      _progress.value = 0;
       _downloadedBytes = 0;
       _totalBytes = asset.size;
       notifyListeners();
@@ -976,7 +985,7 @@ class UpdateService extends ChangeNotifier {
       for (final node in _orderedMirrors) {
         _activeChannelLabel = node.label;
         _status = UpdateActionStatus.downloading;
-        _downloadProgress = 0;
+        _progress.value = 0;
         _downloadedBytes = 0;
         _totalBytes = asset.size;
         _statusMessage = '正在经${node.label}下载 ${asset.name}...';
@@ -995,10 +1004,9 @@ class UpdateService extends ChangeNotifier {
             (received, total) {
               _downloadedBytes = received;
               _totalBytes = total > 0 ? total : asset.size;
-              _downloadProgress = _totalBytes > 0
+              _progress.value = _totalBytes > 0
                   ? (received / _totalBytes).clamp(0.0, 1.0)
                   : 0.0;
-              notifyListeners();
             },
           );
 

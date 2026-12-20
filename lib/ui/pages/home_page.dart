@@ -9,7 +9,9 @@ import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/cinema_backdrop.dart';
 import '../widgets/lan_push_qr_dialog.dart';
+import '../widgets/multi_repo_switcher_dialog.dart';
 import '../widgets/poster_card.dart';
+import '../widgets/tv_focusable.dart';
 
 /// Cinema Home Page: top `CinemaBackdrop` hero stage (live-updated on hover/focus),
 /// "继续观看" horizontal history rail with red progress bars, "热门推荐" poster
@@ -75,11 +77,10 @@ class _HomePageState extends State<HomePage> {
       _lastMetaKey = '';
       return;
     }
-    final stillExists = _featuredItem != null &&
-        items.any((e) => e.vodKey == _featuredItem!.vodKey);
-    if (!stillExists) {
-      _selectFeatured(items.first, notify: false);
-    }
+    final next =
+        items.where((e) => e.vodKey == _featuredItem?.vodKey).firstOrNull ??
+            items.first;
+    if (!identical(next, _featuredItem)) _selectFeatured(next, notify: false);
   }
 
   void _selectFeatured(VodItem item, {bool notify = true}) {
@@ -96,6 +97,15 @@ class _HomePageState extends State<HomePage> {
       }).catchError((_) {});
     }
     if (notify && mounted) setState(() {});
+  }
+
+  Future<void> _showMultiRepoSwitcher() async {
+    final msg = await showMultiRepoSwitcherDialog(
+      context,
+      sourceManager: widget.sourceManager,
+    );
+    if (!mounted || msg == null || msg.isEmpty) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
   Future<void> _showLanPushQrDialog() async {
@@ -118,9 +128,6 @@ class _HomePageState extends State<HomePage> {
     final manager = widget.sourceManager;
     final sites = manager.sites;
     final items = manager.homeData.items;
-    final history = manager.storage.isInitialized
-        ? manager.storage.getWatchHistory()
-        : const <WatchHistoryItem>[];
     final isWide = CupoBreakpoints.isWide(context);
     final viewPadding = MediaQuery.paddingOf(context);
     final rightInset = viewPadding.right;
@@ -243,9 +250,17 @@ class _HomePageState extends State<HomePage> {
                           ),
                         ),
                       ),
-                      TextButton(
+                      CupoTvActionButton(
+                        key: const ValueKey('home_error_retry_btn'),
+                        variant: CupoTvActionButtonVariant.primary,
+                        icon: Icons.refresh_rounded,
+                        label: '重试',
+                        ensureVisibleOnFocus: true,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 8,
+                        ),
                         onPressed: () => manager.loadHome(forceRefresh: true),
-                        child: const Text('重试'),
                       ),
                     ],
                   ),
@@ -254,52 +269,62 @@ class _HomePageState extends State<HomePage> {
             ),
 
           // Continue Watching rail
-          if (history.isNotEmpty) ...[
-            SliverToBoxAdapter(
-              child: Padding(
-                padding: EdgeInsets.fromLTRB(
-                  leftPad,
-                  18,
-                  rightPad,
-                  12,
-                ),
-                child: const Text(
-                  '继续观看',
-                  style: TextStyle(
-                    color: CupoColors.textPrimary,
-                    fontSize: 18,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ),
+          SliverToBoxAdapter(
+            child: ValueListenableBuilder(
+              valueListenable: manager.storage.watchHistoryRevision,
+              builder: (_, _, _) {
+                final history = manager.storage.isInitialized
+                    ? manager.storage.getWatchHistory()
+                    : const <WatchHistoryItem>[];
+                if (history.isEmpty) return const SizedBox.shrink();
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        leftPad,
+                        18,
+                        rightPad,
+                        12,
+                      ),
+                      child: const Text(
+                        '继续观看',
+                        style: TextStyle(
+                          color: CupoColors.textPrimary,
+                          fontSize: 18,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    SizedBox(
+                      height: 248,
+                      child: ListView.separated(
+                        scrollDirection: Axis.horizontal,
+                        padding: EdgeInsets.only(left: leftPad, right: rightPad),
+                        itemCount: history.length.clamp(0, 16),
+                        separatorBuilder: (_, _) => const SizedBox(width: 14),
+                        itemBuilder: (_, idx) {
+                          final h = history[idx];
+                          return PosterCard(
+                            width: 122,
+                            title: h.title,
+                            posterUrl: h.posterUrl,
+                            remarks: h.episodeName,
+                            subtitle: h.positionMs > 0
+                                ? '已看 ${formatPlaybackTime(h.positionMs)}'
+                                : h.siteName,
+                            progress: h.progress > 0 ? h.progress : 0.05,
+                            isPanSource: widget.sourceManager.isPanSiteKey(h.siteKey),
+                            onTap: () => widget.onResumeHistory(h),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                );
+              },
             ),
-            SliverToBoxAdapter(
-              child: SizedBox(
-                height: 248,
-                child: ListView.separated(
-                  scrollDirection: Axis.horizontal,
-                  padding: EdgeInsets.only(left: leftPad, right: rightPad),
-                  itemCount: history.length.clamp(0, 16),
-                  separatorBuilder: (_, _) => const SizedBox(width: 14),
-                  itemBuilder: (_, idx) {
-                    final h = history[idx];
-                    return PosterCard(
-                      width: 122,
-                      title: h.title,
-                      posterUrl: h.posterUrl,
-                      remarks: h.episodeName,
-                      subtitle: h.positionMs > 0
-                          ? '已看 ${formatPlaybackTime(h.positionMs)}'
-                          : h.siteName,
-                      progress: h.progress > 0 ? h.progress : 0.05,
-                      isPanSource: widget.sourceManager.isPanSiteKey(h.siteKey),
-                      onTap: () => widget.onResumeHistory(h),
-                    );
-                  },
-                ),
-              ),
-            ),
-          ],
+          ),
 
           // Trending / Recommended wall
           SliverToBoxAdapter(
@@ -322,13 +347,36 @@ class _HomePageState extends State<HomePage> {
                   ),
                   const SizedBox(width: 10),
                   if (manager.activeSite != null)
-                    Text(
-                      manager.activeSite!.name,
-                      style: const TextStyle(
-                        color: CupoColors.textSecondary,
-                        fontSize: 13,
+                    Flexible(
+                      child: Text(
+                        manager.activeSite!.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: CupoColors.textSecondary,
+                          fontSize: 13,
+                        ),
                       ),
                     ),
+                  if (manager.isMultiRepo) ...[
+                    const SizedBox(width: 10),
+                    CupoFocusPill(
+                      key: const ValueKey('home_quick_switch_repo_btn'),
+                      label: '换仓',
+                      selected: false,
+                      fontSize: 12,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 5,
+                      ),
+                      leading: const Icon(
+                        Icons.layers_rounded,
+                        size: 14,
+                        color: CupoColors.gold,
+                      ),
+                      onSelect: _showMultiRepoSwitcher,
+                    ),
+                  ],
                   const Spacer(),
                   if (manager.isLoadingHome)
                     const SizedBox(
@@ -362,10 +410,13 @@ class _HomePageState extends State<HomePage> {
                         style: TextStyle(color: CupoColors.textSecondary),
                       ),
                       const SizedBox(height: 12),
-                      OutlinedButton.icon(
+                      CupoTvActionButton(
+                        key: const ValueKey('home_empty_refresh_btn'),
+                        variant: CupoTvActionButtonVariant.secondary,
+                        icon: Icons.refresh_rounded,
+                        label: '刷新片单',
+                        ensureVisibleOnFocus: true,
                         onPressed: () => manager.loadHome(forceRefresh: true),
-                        icon: const Icon(Icons.refresh_rounded, size: 18),
-                        label: const Text('刷新片单'),
                       ),
                     ],
                   ),

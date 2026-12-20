@@ -33,6 +33,9 @@ class StreamVariant {
     this.headers = const {},
     this.useLocalProxy = false,
     this.mirrorUrls = const [],
+    this.isVip,
+    this.isTranscoded = false,
+    this.isOriginalDownload = false,
   });
 
   final String label;
@@ -40,6 +43,9 @@ class StreamVariant {
   final Map<String, String> headers;
   final bool useLocalProxy;
   final List<String> mirrorUrls;
+  final bool? isVip;
+  final bool isTranscoded;
+  final bool isOriginalDownload;
 
   StreamVariant copyWith({
     String? label,
@@ -47,6 +53,9 @@ class StreamVariant {
     Map<String, String>? headers,
     bool? useLocalProxy,
     List<String>? mirrorUrls,
+    bool? isVip,
+    bool? isTranscoded,
+    bool? isOriginalDownload,
   }) {
     return StreamVariant(
       label: label ?? this.label,
@@ -54,6 +63,9 @@ class StreamVariant {
       headers: headers ?? this.headers,
       useLocalProxy: useLocalProxy ?? this.useLocalProxy,
       mirrorUrls: mirrorUrls ?? this.mirrorUrls,
+      isVip: isVip ?? this.isVip,
+      isTranscoded: isTranscoded ?? this.isTranscoded,
+      isOriginalDownload: isOriginalDownload ?? this.isOriginalDownload,
     );
   }
 
@@ -63,6 +75,9 @@ class StreamVariant {
         'headers': headers,
         'useLocalProxy': useLocalProxy,
         if (mirrorUrls.isNotEmpty) 'mirrorUrls': mirrorUrls,
+        if (isVip != null) 'isVip': isVip,
+        if (isTranscoded) 'isTranscoded': true,
+        if (isOriginalDownload) 'isOriginalDownload': true,
       };
 
   factory StreamVariant.fromJson(Map<String, dynamic> json) {
@@ -82,6 +97,12 @@ class StreamVariant {
       useLocalProxy:
           json['useLocalProxy'] is bool ? json['useLocalProxy'] as bool : false,
       mirrorUrls: mirrors,
+      isVip: json['isVip'] is bool ? json['isVip'] as bool : null,
+      isTranscoded:
+          json['isTranscoded'] is bool ? json['isTranscoded'] as bool : false,
+      isOriginalDownload: json['isOriginalDownload'] is bool
+          ? json['isOriginalDownload'] as bool
+          : false,
     );
   }
 }
@@ -96,6 +117,7 @@ class PlayableStream {
     this.variants = const [],
     this.useLocalProxy = false,
     this.mirrorUrls = const [],
+    this.isVip,
   });
 
   final String url;
@@ -106,6 +128,7 @@ class PlayableStream {
   final List<StreamVariant> variants;
   final bool useLocalProxy;
   final List<String> mirrorUrls;
+  final bool? isVip;
 
   PlayableStream copyWith({
     String? url,
@@ -116,6 +139,7 @@ class PlayableStream {
     List<StreamVariant>? variants,
     bool? useLocalProxy,
     List<String>? mirrorUrls,
+    bool? isVip,
   }) {
     return PlayableStream(
       url: url ?? this.url,
@@ -126,6 +150,7 @@ class PlayableStream {
       variants: variants ?? this.variants,
       useLocalProxy: useLocalProxy ?? this.useLocalProxy,
       mirrorUrls: mirrorUrls ?? this.mirrorUrls,
+      isVip: isVip ?? this.isVip,
     );
   }
 
@@ -138,6 +163,7 @@ class PlayableStream {
         'variants': variants.map((v) => v.toJson()).toList(),
         'useLocalProxy': useLocalProxy,
         if (mirrorUrls.isNotEmpty) 'mirrorUrls': mirrorUrls,
+        if (isVip != null) 'isVip': isVip,
       };
 
   factory PlayableStream.fromJson(Map<String, dynamic> json) {
@@ -176,6 +202,7 @@ class PlayableStream {
       useLocalProxy:
           json['useLocalProxy'] is bool ? json['useLocalProxy'] as bool : false,
       mirrorUrls: mirrors,
+      isVip: json['isVip'] is bool ? json['isVip'] as bool : null,
     );
   }
 }
@@ -259,6 +286,78 @@ class WatchHistoryItem {
         'updatedAt': updatedAt,
       };
 
+  // IDs are opaque, including URL-shaped Pan and CatVod identifiers.
+  static final _inlineHeader = RegExp(
+    r'[?&#]?@(?:Cookie|Referer|User-Agent|Headers|Authorization)=.*',
+    caseSensitive: false,
+    dotAll: true,
+  );
+  static final _credential = RegExp(
+    r'^(?:cookie|authorization|auth|password|pass(?:wd)?|api[-_]?key|'
+    r'(?:access[-_]?|refresh[-_]?|security[-_]?)?token|session(?:id)?|'
+    r'sign(?:ature)?|x-(?:oss|amz)-(?:security-token|signature|credential))=',
+    caseSensitive: false,
+  );
+
+  WatchHistoryItem? forLan(String subscription) {
+    if (siteKey.isEmpty || vodId.isEmpty || vodKey != '$siteKey::$vodId' ||
+        vodId == subscription) {
+      return null;
+    }
+    if (posterUrl.isEmpty) return this;
+    var clean = posterUrl.replaceFirst(_inlineHeader, '').trim();
+    final uri = Uri.tryParse(clean);
+    if (uri == null || clean == subscription) return copyWith(posterUrl: '');
+    if (uri.userInfo.isNotEmpty) clean = uri.replace(userInfo: '').toString();
+    if (uri.hasQuery) {
+      // Keep the raw CDN parameter order, repeated keys and imageView2 paths.
+      final parts = uri.query.split('&');
+      final count = parts.length;
+      parts.removeWhere(_credential.hasMatch);
+      if (parts.length != count) {
+        final start = clean.indexOf('?');
+        final end = clean.indexOf('#', start);
+        clean = clean.replaceRange(start, end < 0 ? clean.length : end,
+            parts.isEmpty ? '' : '?${parts.join('&')}');
+      }
+    }
+    if (clean == posterUrl) return this;
+    return copyWith(posterUrl: clean == subscription ? '' : clean);
+  }
+
+  factory WatchHistoryItem.fromLan(Map<String, dynamic> row) {
+    if (row case {
+      'vodKey': String key,
+      'siteKey': String site,
+      'siteName': String name,
+      'vodId': String id,
+      'title': String title,
+      'posterUrl': String poster,
+      'episodeName': String episode,
+      'episodeIndex': int index && >= 0,
+      'routeIndex': int route && >= 0,
+      'positionMs': int position && >= 0,
+      'durationMs': int duration && >= 0,
+      'updatedAt': int updated && >= 0,
+    } when site.isNotEmpty && id.isNotEmpty && key == '$site::$id') {
+      return WatchHistoryItem(
+        vodKey: key,
+        siteKey: site,
+        siteName: name,
+        vodId: id,
+        title: title,
+        posterUrl: poster,
+        episodeName: episode,
+        episodeIndex: index,
+        routeIndex: route,
+        positionMs: position,
+        durationMs: duration,
+        updatedAt: updated,
+      );
+    }
+    throw const FormatException();
+  }
+
   factory WatchHistoryItem.fromJson(Map<String, dynamic> json) {
     final siteKey = (json['siteKey'] ?? '').toString();
     final vodId = (json['vodId'] ?? '').toString();
@@ -281,7 +380,7 @@ class WatchHistoryItem {
           json['durationMs'] is num ? (json['durationMs'] as num).toInt() : 0,
       updatedAt: json['updatedAt'] is num
           ? (json['updatedAt'] as num).toInt()
-          : DateTime.now().millisecondsSinceEpoch,
+          : 0,
     );
   }
 }

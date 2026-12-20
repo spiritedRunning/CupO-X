@@ -10,6 +10,13 @@ import 'package:dio/io.dart';
 import 'darwin_bound_http.dart';
 import 'json_comment_stripper.dart';
 
+/// Socket connection callback signature (injectable for deterministic unit tests).
+typedef SocketStartConnectFn = Future<ConnectionTask<Socket>> Function(
+  Object host,
+  int port, {
+  Object? sourceAddress,
+});
+
 /// Host lookup callback signature (injectable for deterministic unit tests).
 typedef HostLookupFn = Future<List<InternetAddress>> Function(String host);
 
@@ -97,6 +104,9 @@ class DohResolver {
     PhysicalInterfacesFn? discoverInterfaces,
     DarwinBoundFetchFn? darwinBoundFetch,
     DarwinBoundTlsFetchFn? darwinBoundTlsFetch,
+    SocketStartConnectFn? socketStartConnect,
+    Duration? pass1Budget,
+    Duration? edgeDialTimeout,
     bool? enableDarwinBoundIf,
     DateTime Function()? clock,
   })  : _hasCustomDirectDio = directDio != null,
@@ -118,6 +128,9 @@ class DohResolver {
             ((enableDarwinBoundIf ?? (Platform.isIOS || Platform.isMacOS))
                 ? DarwinBoundHttp.fetchTls
                 : null),
+        _socketStartConnect = socketStartConnect ?? Socket.startConnect,
+        _pass1Budget = pass1Budget ?? pass1PhysicalBindBudget,
+        _edgeDialTimeout = edgeDialTimeout ?? defaultEdgeDialTimeout,
         _clock = clock ?? DateTime.now;
 
   static const String alidnsResolveUrl = 'https://dns.alidns.com/resolve';
@@ -134,7 +147,11 @@ class DohResolver {
       '(KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36';
 
   static const Duration cacheTtl = Duration(minutes: 10);
+  static const Duration edgeFailCooldown = Duration(seconds: 15);
   static const int maxIpsToTry = 4;
+  static const int maxPass1PhysicalBindIps = 2;
+  static const Duration pass1PhysicalBindBudget = Duration(seconds: 5);
+  static const Duration defaultEdgeDialTimeout = Duration(milliseconds: 3500);
 
   static const List<String> _virtualIfacePrefixes = [
     'utun',
@@ -157,6 +174,56 @@ class DohResolver {
     'tailscale',
     'gif',
     'stf',
+    'wintun',
+    'clash',
+    'mihomo',
+    'sing-box',
+    'singbox',
+    'meta',
+    'nekoray',
+    'v2ray',
+    'vethernet',
+    'hyper-v',
+    'vmware',
+    'zerotier',
+    'flclash',
+    'surge',
+    'loon',
+    'shadowrocket',
+  ];
+
+  static const List<String> _virtualIfaceKeywords = [
+    'wintun',
+    'clash',
+    'mihomo',
+    'sing-box',
+    'singbox',
+    'nekoray',
+    'v2ray',
+    'vethernet',
+    'hyper-v',
+    'vmware',
+    'tailscale',
+    'zerotier',
+    'flclash',
+    'wireguard',
+    'tap-windows',
+    'utun',
+    'virtualbox',
+  ];
+
+  static const List<String> _domesticCloudDriveSuffixes = [
+    'quark.cn',
+    'uc.cn',
+    'ucweb.com',
+    'baidupcs.com',
+    'baidu.com',
+    'bdstatic.com',
+    'bcebos.com',
+    'aliyundrive.com',
+    'alipan.com',
+    'aliyuncs.com',
+    'alicdn.com',
   ];
 
   final bool _hasCustomDirectDio;
@@ -169,12 +236,20 @@ class DohResolver {
   final PhysicalInterfacesFn _discoverInterfaces;
   final DarwinBoundFetchFn? _darwinBoundFetch;
   final DarwinBoundTlsFetchFn? _darwinBoundTlsFetch;
+  final SocketStartConnectFn _socketStartConnect;
+  final Duration _pass1Budget;
+  final Duration _edgeDialTimeout;
   final DateTime Function() _clock;
 
   final Map<String, _DohCacheEntry> _ipCache = {};
+  final Map<String, Future<List<String>>> _inFlightDoh = {};
   final Map<String, _WorkingBypassProfile> _workingProfiles = {};
+  final Map<String, int> _edgeRrCursors = {};
+  final Map<String, int> _unhealthyEdgeUntilMs = {};
   final Map<String, Dio> _boundDios = {};
   final Map<String, Dio> _sniIpDios = {};
+  List<PhysicalInterfaceInfo>? _cachedPhysicalIfaces;
+  DateTime? _physicalIfacesExpiresAt;
 
   static Dio _createSystemDio() {
     return Dio(
@@ -352,9 +427,54 @@ class DohResolver {
     return true;
   }
 
+  /// Returns `true` when [host] belongs to a domestic Chinese cloud-drive API
+  /// or CDN domain (`*.quark.cn`, `*.uc.cn`, `*.baidupcs.com`, `*.baidu.com`,
+  /// `*.aliyundrive.com`, `*.alicdn.com`, etc.) that must always bypass system
+  /// HTTP proxies / Clash TUN and connect directly to domestic edge nodes.
+  static bool isDomesticCloudDriveHost(String host) {
+    final clean = host.trim().toLowerCase();
+    if (clean.isEmpty) return false;
+    for (final suffix in _domesticCloudDriveSuffixes) {
+      if (clean == suffix || clean.endsWith('.$suffix')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Returns the `HttpClient.findProxy` directive for [uri]:
+  /// - Always `'DIRECT'` when [directAll] is true, for loopback hosts, or for
+  ///   domestic cloud-drive API/CDN domains (`*.quark.cn`, `*.uc.cn`,
+  ///   `*.baidupcs.com`, `*.baidu.com`, `*.aliyundrive.com`, `*.alicdn.com`).
+  /// - Otherwise delegates to `HttpClient.findProxyFromEnvironment(uri)`.
+  static String proxyDirectiveForUri(Uri uri, {bool directAll = false}) {
+    final host = uri.host.trim().toLowerCase();
+    if (directAll ||
+        host.isEmpty ||
+        host == 'localhost' ||
+        host == '127.0.0.1' ||
+        host == '::1' ||
+        isDomesticCloudDriveHost(host)) {
+      return 'DIRECT';
+    }
+    return HttpClient.findProxyFromEnvironment(uri);
+  }
+
+  static bool isVirtualInterfaceName(String name) {
+    final lower = name.trim().toLowerCase();
+    if (lower.isEmpty) return true;
+    if (_virtualIfacePrefixes.any(lower.startsWith)) return true;
+    if (_virtualIfaceKeywords.any(lower.contains)) return true;
+    if (RegExp(r'(?:^|[\s\-_()./])meta(?:$|[\s\-_()./])').hasMatch(lower)) {
+      return true;
+    }
+    return false;
+  }
+
   /// Filters and priority-ranks raw IPv4 interface records, excluding virtual
-  /// VPN/tunnel adapters (`utun*`, `tun*`, `wg*`, etc.) while retaining
-  /// cellular CGNAT interfaces like `pdp_ip0` (`100.64.x.x`).
+  /// VPN/tunnel adapters (`utun*`, `tun*`, `wg*`, `wintun`, `clash`, `mihomo`,
+  /// `sing-box`, `meta`, `nekoray`, `v2ray`, etc.) while retaining cellular
+  /// CGNAT interfaces like `pdp_ip0` (`100.64.x.x`).
   static List<PhysicalInterfaceInfo> filterPhysicalIpv4Interfaces(
     Iterable<PhysicalInterfaceInfo> rawInterfaces,
   ) {
@@ -362,7 +482,7 @@ class DohResolver {
     for (final entry in rawInterfaces) {
       final nameLower = entry.name.trim().toLowerCase();
       if (nameLower.isEmpty) continue;
-      if (_virtualIfacePrefixes.any(nameLower.startsWith)) continue;
+      if (isVirtualInterfaceName(nameLower)) continue;
       if (entry.address.type != InternetAddressType.IPv4) continue;
       final ip = entry.address.address.trim();
       if (!isUsablePhysicalInterfaceIp(ip)) continue;
@@ -374,10 +494,11 @@ class DohResolver {
     return candidates;
   }
 
-  /// Discovers active physical IPv4 interfaces (excluding VPN `utun`/`tun`/`wg`,
-  /// loopback, link-local, and Fake-IP ranges, while preserving 5G/4G CGNAT
-  /// `100.64.0.0/10` on `pdp_ip0`), ordered by priority
-  /// (`en0` -> `pdp_ip0` -> `wlan0` -> `eth*` -> others).
+  /// Discovers active physical IPv4 interfaces (excluding VPN `utun`/`tun`/`wg`/
+  /// `wintun`/`clash`/`mihomo`/`sing-box`/`meta`/`nekoray`/`v2ray`, loopback,
+  /// link-local, and Fake-IP ranges, while preserving 5G/4G CGNAT `100.64.0.0/10`
+  /// on `pdp_ip0`), ordered by priority
+  /// (`en0` -> `pdp_ip0` -> `wlan0` -> `eth*` -> `Wi-Fi`/`以太网` -> others).
   static Future<List<PhysicalInterfaceInfo>> discoverPhysicalIpv4Interfaces() async {
     try {
       final interfaces = await NetworkInterface.list(
@@ -396,6 +517,247 @@ class DohResolver {
     }
   }
 
+  /// Picks and caches (60s) the highest-priority physical LAN/cellular IPv4
+  /// interface address for direct `Socket.startConnect(sourceAddress: ...)`
+  /// binding across Windows, macOS, Linux, and mobile.
+  Future<InternetAddress?> pickPreferredPhysicalIpv4({
+    bool forceRefresh = false,
+  }) async {
+    final now = _clock();
+    if (!forceRefresh &&
+        _cachedPhysicalIfaces != null &&
+        _physicalIfacesExpiresAt != null &&
+        now.isBefore(_physicalIfacesExpiresAt!)) {
+      return _cachedPhysicalIfaces!.isNotEmpty
+          ? _cachedPhysicalIfaces!.first.address
+          : null;
+    }
+    try {
+      final list = await _discoverInterfaces();
+      _cachedPhysicalIfaces = list;
+      _physicalIfacesExpiresAt = now.add(const Duration(seconds: 60));
+      return list.isNotEmpty ? list.first.address : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Configures [client] so domestic cloud-drive APIs and CDN streams always
+  /// bypass system HTTP proxies (`findProxy = DIRECT`), resolve authentic
+  /// domestic CDN IPs via AliDoH/DNSPod (immune to Clash Fake-IP `198.18/15`),
+  /// and bind to a physical LAN IPv4 `sourceAddress` when available (with
+  /// seamless fallback to unbound connect).
+  void configureDirectHttpClient(
+    HttpClient client, {
+    bool directAll = false,
+  }) {
+    client.findProxy = (uri) => proxyDirectiveForUri(uri, directAll: directAll);
+    client.connectionFactory = (uri, proxyHost, proxyPort) {
+      return _openCloudAwareConnection(
+        uri,
+        proxyHost: proxyHost,
+        proxyPort: proxyPort,
+      );
+    };
+  }
+
+  Future<ConnectionTask<Socket>> _openCloudAwareConnection(
+    Uri uri, {
+    String? proxyHost,
+    int? proxyPort,
+  }) async {
+    final host = uri.host.trim();
+    final port = uri.port > 0 ? uri.port : (uri.scheme == 'https' ? 443 : 80);
+    final isHttps = uri.scheme.toLowerCase() == 'https';
+
+    // Respect explicit proxy forwarding for non-cloud hosts when requested.
+    if (proxyHost != null && proxyHost.isNotEmpty) {
+      return _socketStartConnect(proxyHost, proxyPort ?? 80);
+    }
+
+    // Fast path for loopback / non-cloud hosts: zero extra DNS/DoH overhead.
+    if (!isDomesticCloudDriveHost(host)) {
+      final task = await _socketStartConnect(host, port);
+      if (!isHttps) return task;
+      return ConnectionTask.fromSocket(
+        task.socket.then((sock) => SecureSocket.secure(sock, host: host)),
+        task.cancel,
+      );
+    }
+
+    var cancelled = false;
+    ConnectionTask<Socket>? activeTask;
+
+    Future<Socket> dialDirect() async {
+      Future<Socket> attemptDial(
+        Object connectHost, {
+        InternetAddress? sourceAddress,
+        Duration? timeout,
+      }) async {
+        final effectiveTimeout = timeout ?? _edgeDialTimeout;
+        if (cancelled) {
+          throw const SocketException('Connection cancelled');
+        }
+        final task = await _socketStartConnect(
+          connectHost,
+          port,
+          sourceAddress: sourceAddress,
+        );
+        activeTask = task;
+        try {
+          final sock = await task.socket.timeout(effectiveTimeout);
+          if (cancelled) {
+            sock.destroy();
+            throw const SocketException('Connection cancelled');
+          }
+          if (!isHttps) return sock;
+          final Socket tls;
+          try {
+            tls = await SecureSocket.secure(sock, host: host)
+                .timeout(effectiveTimeout);
+          } catch (_) {
+            try {
+              sock.destroy();
+            } catch (_) {}
+            rethrow;
+          }
+          if (cancelled) {
+            tls.destroy();
+            throw const SocketException('Connection cancelled');
+          }
+          return tls;
+        } catch (_) {
+          try {
+            task.cancel();
+          } catch (_) {}
+          rethrow;
+        } finally {
+          if (identical(activeTask, task)) {
+            activeTask = null;
+          }
+        }
+      }
+
+      // 1. Resolve authentic domestic CDN IP via DoH (cached 10 min, in-flight deduplicated).
+      List<String> dohIps = const [];
+      try {
+        dohIps = await resolveA(host).timeout(
+          const Duration(milliseconds: 1600),
+          onTimeout: () => const [],
+        );
+      } catch (_) {
+        dohIps = const [];
+      }
+
+      final physIpv4 = await pickPreferredPhysicalIpv4();
+      final hostKey = host.toLowerCase();
+      final orderedIps = nextRoundRobinIps(hostKey, dohIps);
+
+      // 2. Distribute concurrent cloud connections across all healthy DoH edge
+      // IPv4/IPv6 nodes via per-host Round-Robin (preserving single-IP behavior),
+      // failing over automatically to the next edge IP on connect/TLS timeout.
+      if (orderedIps.isNotEmpty) {
+        final candidates = orderedIps.length > maxIpsToTry
+            ? orderedIps.sublist(0, maxIpsToTry)
+            : orderedIps;
+
+        if (candidates.length == 1) {
+          final onlyIp = candidates.first;
+          final isIpv4 = !onlyIp.contains(':');
+          if (physIpv4 != null && isIpv4) {
+            try {
+              return await attemptDial(onlyIp, sourceAddress: physIpv4);
+            } catch (_) {
+              if (cancelled) rethrow;
+            }
+          }
+          try {
+            return await attemptDial(onlyIp);
+          } catch (_) {
+            if (cancelled) rethrow;
+            _advanceCursor(hostKey);
+          }
+        } else {
+          // Pass 1: physical LAN IPv4 binding across at most `min(2, ipv4s)`
+          // edge candidates within a strict total budget (`<= 5s`) so a broken
+          // NIC route never exhausts the outer 12s connectTimeout before Pass 2.
+          if (physIpv4 != null) {
+            final ipv4Candidates = [
+              for (final ip in candidates)
+                if (!ip.contains(':')) ip,
+            ];
+            final pass1Ips = ipv4Candidates.length > maxPass1PhysicalBindIps
+                ? ipv4Candidates.sublist(0, maxPass1PhysicalBindIps)
+                : ipv4Candidates;
+            final pass1DeadlineMs =
+                _clock().millisecondsSinceEpoch + _pass1Budget.inMilliseconds;
+            final failedPhysIps = <String>[];
+            for (final edgeIp in pass1Ips) {
+              final remainingMs =
+                  pass1DeadlineMs - _clock().millisecondsSinceEpoch;
+              if (remainingMs <= 0) break;
+              final dialTimeoutMs =
+                  min(_edgeDialTimeout.inMilliseconds, remainingMs);
+              try {
+                final sock = await attemptDial(
+                  edgeIp,
+                  sourceAddress: physIpv4,
+                  timeout: Duration(milliseconds: dialTimeoutMs),
+                );
+                for (final badIp in failedPhysIps) {
+                  _markEdgeIpUnhealthy(hostKey, badIp);
+                }
+                _clearEdgeIpUnhealthy(hostKey, edgeIp);
+                return sock;
+              } catch (_) {
+                if (cancelled) rethrow;
+                failedPhysIps.add(edgeIp);
+              }
+            }
+          }
+
+          // Pass 2: unbound direct dial across IPv4/IPv6 edge candidates.
+          for (final edgeIp in candidates) {
+            try {
+              final sock = await attemptDial(edgeIp);
+              _clearEdgeIpUnhealthy(hostKey, edgeIp);
+              return sock;
+            } catch (_) {
+              if (cancelled) rethrow;
+              _markEdgeIpUnhealthy(hostKey, edgeIp);
+              _advanceCursor(hostKey);
+            }
+          }
+        }
+      }
+
+      // 3. Fallback B: Hostname with physical sourceAddress (if system DNS isn't Fake-IP).
+      if (physIpv4 != null) {
+        final hijacked = await isHostHijackedToFakeIp(host);
+        if (!hijacked && !cancelled) {
+          try {
+            return await attemptDial(host, sourceAddress: physIpv4);
+          } catch (_) {
+            if (cancelled) rethrow;
+          }
+        }
+      }
+
+      // 4. Final fallback: standard OS connect.
+      return attemptDial(host, timeout: const Duration(seconds: 10));
+    }
+
+    return ConnectionTask.fromSocket(
+      dialDirect(),
+      () {
+        cancelled = true;
+        try {
+          activeTask?.cancel();
+        } catch (_) {}
+      },
+    );
+  }
+
   static int _ifaceRank(String name) {
     final lower = name.trim().toLowerCase();
     if (lower == 'en0') return 0;
@@ -403,8 +765,10 @@ class DohResolver {
     if (lower == 'wlan0') return 2;
     if (lower.startsWith('eth')) return 3;
     if (lower == 'en1') return 4;
-    if (lower.contains('wi-fi') || lower.contains('wifi')) return 5;
-    if (lower.contains('ethernet')) return 6;
+    if (lower.contains('wi-fi') || lower.contains('wifi') || lower == 'wlan') {
+      return 5;
+    }
+    if (lower.contains('ethernet') || lower.contains('以太网')) return 6;
     if (lower.startsWith('en')) return 7;
     if (lower.startsWith('pdp_ip')) return 8;
     return 20;
@@ -461,8 +825,30 @@ class DohResolver {
     return true;
   }
 
-  /// Parses AliDoH / DNSPod JSON (`{"Answer":[{"type":1,"data":"..."}]}`)
-  /// into deduplicated public IPv4 strings.
+  /// Returns true for valid, globally routable IPv6 literals (rejecting
+  /// loopback, link-local, multicast, unspecified, ULA `fc00::/7`, and
+  /// documentation `2001:db8::/32`).
+  static bool isPublicIpv6(String ip) {
+    final trimmed = ip.trim();
+    if (!trimmed.contains(':')) return false;
+    final addr = InternetAddress.tryParse(trimmed);
+    if (addr == null || addr.type != InternetAddressType.IPv6) return false;
+    if (addr.isLoopback || addr.isLinkLocal || addr.isMulticast) return false;
+    final raw = addr.rawAddress;
+    if (raw.length != 16) return false;
+    if (raw.every((b) => b == 0)) return false;
+    if ((raw[0] & 0xfe) == 0xfc) return false;
+    if (raw[0] == 0x20 &&
+        raw[1] == 0x01 &&
+        raw[2] == 0x0d &&
+        raw[3] == 0xb8) {
+      return false;
+    }
+    return true;
+  }
+
+  /// Parses AliDoH / DNSPod JSON (`{"Answer":[{"type":1|28,"data":"..."}]}`)
+  /// into deduplicated public IPv4/IPv6 edge strings.
   static List<String> parseDohJson(dynamic decoded) {
     if (decoded is! Map) return const [];
     final answers = decoded['Answer'];
@@ -473,9 +859,12 @@ class DohResolver {
     for (final item in answers) {
       if (item is! Map) continue;
       final type = item['type'];
-      if (type != 1 && type?.toString() != '1') continue;
+      final isA = type == 1 || type?.toString() == '1';
+      final isAaaa = type == 28 || type?.toString() == '28';
+      if (!isA && !isAaaa) continue;
       final data = (item['data'] ?? '').toString().trim();
-      if (isPublicIpv4(data) && seen.add(data)) {
+      final valid = isA ? isPublicIpv4(data) : isPublicIpv6(data);
+      if (valid && seen.add(data)) {
         ips.add(data);
       }
     }
@@ -527,7 +916,8 @@ class DohResolver {
   }
 
   /// Resolves [host] A records via AliDoH (`dns.alidns.com`, plus domestic ECS
-  /// & `223.5.5.5` direct IP fallback) and `doh.pub`, caching for 10 minutes.
+  /// & `223.5.5.5` direct IP fallback) and `doh.pub`, caching for 10 minutes
+  /// with in-flight deduplication across concurrent workers.
   Future<List<String>> resolveA(
     String host, {
     bool forceRefresh = false,
@@ -542,6 +932,23 @@ class DohResolver {
       return _rotatedIps(cached);
     }
 
+    if (!forceRefresh) {
+      final inflight = _inFlightDoh[key];
+      if (inflight != null) return inflight;
+    }
+
+    final future = _doResolveA(key);
+    _inFlightDoh[key] = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_inFlightDoh[key], future)) {
+        _inFlightDoh.remove(key);
+      }
+    }
+  }
+
+  Future<List<String>> _doResolveA(String key) async {
     var ips = await _queryDohEndpoint(alidnsResolveUrl, key);
     if (ips.isEmpty) {
       ips = await _queryDohEndpoint(
@@ -560,7 +967,7 @@ class DohResolver {
     if (ips.isNotEmpty) {
       _ipCache[key] = _DohCacheEntry(
         ips: ips,
-        expiresAt: now.add(cacheTtl),
+        expiresAt: _clock().add(cacheTtl),
       );
     }
     return ips;
@@ -596,6 +1003,46 @@ class DohResolver {
     s = JsonCommentStripper.strip(s).trim();
     if (s.isEmpty) return null;
     return jsonDecode(s);
+  }
+
+  /// Rotates [ips] using a per-host monotonically advancing Round-Robin cursor
+  /// so concurrent connections spread evenly across healthy IPv4/IPv6 edge
+  /// nodes instead of pinning every socket to `ips.first`.
+  ///
+  /// Temporarily failed edge IPs (within [edgeFailCooldown]) are placed at the
+  /// tail as last-resort fallbacks; single-IP lists are returned unchanged.
+  List<String> nextRoundRobinIps(String host, List<String> ips) {
+    if (ips.length <= 1) return ips;
+    final key = host.trim().toLowerCase();
+    final nowMs = _clock().millisecondsSinceEpoch;
+    final healthy = <String>[];
+    final cooledDown = <String>[];
+    for (final ip in ips) {
+      final until = _unhealthyEdgeUntilMs['$key|$ip'] ?? 0;
+      if (until > nowMs) {
+        cooledDown.add(ip);
+      } else {
+        healthy.add(ip);
+      }
+    }
+    final active = healthy.isNotEmpty ? healthy : ips;
+    final current = _edgeRrCursors[key] ?? 0;
+    final start = current % active.length;
+    _edgeRrCursors[key] = (current + 1) & 0x3FFFFFFF;
+    return [
+      for (var i = 0; i < active.length; i++)
+        active[(start + i) % active.length],
+      if (healthy.isNotEmpty) ...cooledDown,
+    ];
+  }
+
+  void _markEdgeIpUnhealthy(String hostKey, String ip) {
+    final until = _clock().millisecondsSinceEpoch + edgeFailCooldown.inMilliseconds;
+    _unhealthyEdgeUntilMs['$hostKey|$ip'] = until;
+  }
+
+  void _clearEdgeIpUnhealthy(String hostKey, String ip) {
+    _unhealthyEdgeUntilMs.remove('$hostKey|$ip');
   }
 
   List<String> _rotatedIps(_DohCacheEntry entry) {
@@ -959,6 +1406,88 @@ class DohResolver {
     );
   }
 
+  static const Set<int> _redirectStatusCodes = {301, 302, 303, 307, 308};
+
+  static int effectivePort(Uri uri) {
+    if (uri.hasPort && uri.port > 0) return uri.port;
+    return uri.scheme.toLowerCase() == 'https' ? 443 : 80;
+  }
+
+  /// RFC 6454 origin comparison (`scheme`, case-insensitive `host`, effective
+  /// `port`). Returns `false` on cross-host, port change, or HTTPS->HTTP
+  /// downgrade.
+  static bool isSameOrigin(Uri a, Uri b) {
+    return a.scheme.toLowerCase() == b.scheme.toLowerCase() &&
+        a.host.toLowerCase() == b.host.toLowerCase() &&
+        effectivePort(a) == effectivePort(b);
+  }
+
+  static String _maskUrlForError(String rawUrl) {
+    final uri = Uri.tryParse(rawUrl.trim());
+    if (uri == null || uri.userInfo.isEmpty) return rawUrl;
+    final info = uri.userInfo;
+    final colon = info.indexOf(':');
+    final masked = colon >= 0 ? '${info.substring(0, colon)}:***' : '***';
+    return uri.replace(userInfo: masked).toString();
+  }
+
+  static String _encodeBasicAuthFromUserInfo(String userInfo) {
+    String decodedInfo;
+    try {
+      decodedInfo = Uri.decodeComponent(userInfo);
+    } catch (_) {
+      decodedInfo = userInfo;
+    }
+    return 'Basic ${base64Encode(utf8.encode(decodedInfo))}';
+  }
+
+  static ({Uri cleanUri, Map<String, String> headers}) _extractInitialUriAuth(
+    Uri uri,
+    Map<String, String> headers,
+  ) {
+    final nextHeaders = Map<String, String>.from(headers);
+    if (uri.userInfo.isEmpty) {
+      return (cleanUri: uri, headers: nextHeaders);
+    }
+    final hasAuth =
+        nextHeaders.keys.any((k) => k.toLowerCase() == 'authorization');
+    if (!hasAuth) {
+      nextHeaders['Authorization'] =
+          _encodeBasicAuthFromUserInfo(uri.userInfo);
+    }
+    return (cleanUri: uri.replace(userInfo: ''), headers: nextHeaders);
+  }
+
+  /// Prepares the next hop URI and headers for a manual 301/302/303/307/308
+  /// redirect. On any cross-origin redirect (different host, port, or scheme
+  /// such as HTTPS->HTTP downgrade), strips all case-insensitive
+  /// `Authorization`, `Proxy-Authorization`, and `Cookie` headers. If [nextUri]
+  /// explicitly embeds its own `userInfo`, applies Basic Auth for [nextUri] and
+  /// strips `userInfo` from the wire URL.
+  static ({Uri nextUri, Map<String, String> headers}) prepareRedirectRequest({
+    required Uri currentUri,
+    required Uri nextUri,
+    required Map<String, String> headers,
+  }) {
+    final nextHeaders = Map<String, String>.from(headers);
+    if (!isSameOrigin(currentUri, nextUri)) {
+      nextHeaders.removeWhere((k, _) {
+        final lower = k.toLowerCase();
+        return lower == 'authorization' ||
+            lower == 'proxy-authorization' ||
+            lower == 'cookie';
+      });
+    }
+    var cleanNext = nextUri;
+    if (nextUri.userInfo.isNotEmpty) {
+      nextHeaders.removeWhere((k, _) => k.toLowerCase() == 'authorization');
+      nextHeaders['Authorization'] =
+          _encodeBasicAuthFromUserInfo(nextUri.userInfo);
+      cleanNext = nextUri.replace(userInfo: '');
+    }
+    return (nextUri: cleanNext, headers: nextHeaders);
+  }
+
   Future<({T data, String contentType, int statusCode})> _executeDirect<T>(
     String url, {
     Dio? dio,
@@ -967,13 +1496,16 @@ class DohResolver {
     Duration? receiveTimeout,
   }) async {
     final client = dio ?? _directDio;
-    var currentUrl = url;
+    final initial = _extractInitialUriAuth(Uri.parse(url), headers);
+    var currentUri = initial.cleanUri;
+    var activeHeaders = initial.headers;
     for (var hop = 0; hop < 4; hop++) {
+      final currentUrl = currentUri.toString();
       final mergedHeaders = <String, dynamic>{
         'User-Agent': defaultUserAgent,
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-        ...headers,
+        ...activeHeaders,
       };
       final resp = await client.get<T>(
         currentUrl,
@@ -986,18 +1518,26 @@ class DohResolver {
         ),
       );
       final code = resp.statusCode ?? 0;
-      if (code >= 300 && code < 400) {
+      if (_redirectStatusCodes.contains(code)) {
         final loc = resp.headers.value('location')?.trim() ?? '';
         if (loc.isNotEmpty) {
-          currentUrl = Uri.parse(currentUrl).resolve(loc).toString();
+          final resolved = currentUri.resolve(loc);
+          final prepared = prepareRedirectRequest(
+            currentUri: currentUri,
+            nextUri: resolved,
+            headers: activeHeaders,
+          );
+          currentUri = prepared.nextUri;
+          activeHeaders = prepared.headers;
           continue;
         }
       }
       return _validateResponse<T>(currentUrl, resp, responseType);
     }
+    final safeUrl = _maskUrlForError(url);
     throw DioException(
-      requestOptions: RequestOptions(path: url),
-      message: 'Too many redirects for $url',
+      requestOptions: RequestOptions(path: safeUrl),
+      message: 'Too many redirects for $safeUrl',
     );
   }
 
@@ -1010,7 +1550,9 @@ class DohResolver {
     InternetAddress? sourceAddress,
     Duration? receiveTimeout,
   }) async {
-    var targetUri = originalUri;
+    final initial = _extractInitialUriAuth(originalUri, callerHeaders);
+    var targetUri = initial.cleanUri;
+    var activeHeaders = initial.headers;
     for (var hop = 0; hop < 4; hop++) {
       final isHttps = targetUri.scheme.toLowerCase() == 'https';
       final path = targetUri.path.isEmpty ? '/' : targetUri.path;
@@ -1042,7 +1584,7 @@ class DohResolver {
       final mergedHeaders = <String, dynamic>{
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-        ...callerHeaders,
+        ...activeHeaders,
         'Host': targetUri.authority,
         'User-Agent': userAgent,
       };
@@ -1059,13 +1601,19 @@ class DohResolver {
       );
 
       final code = resp.statusCode ?? 0;
-      if (code >= 300 && code < 400) {
+      if (_redirectStatusCodes.contains(code)) {
         final loc = resp.headers.value('location')?.trim() ?? '';
         if (loc.isNotEmpty) {
           final next = targetUri.resolve(loc);
           if (next.host.toLowerCase() == originalUri.host.toLowerCase() ||
               next.host.isEmpty) {
-            targetUri = next;
+            final prepared = prepareRedirectRequest(
+              currentUri: targetUri,
+              nextUri: next,
+              headers: activeHeaders,
+            );
+            targetUri = prepared.nextUri;
+            activeHeaders = prepared.headers;
             continue;
           }
         }
@@ -1073,7 +1621,8 @@ class DohResolver {
       return _validateResponse<T>(requestUrl, resp, responseType);
     }
     throw DioException(
-      requestOptions: RequestOptions(path: originalUri.toString()),
+      requestOptions:
+          RequestOptions(path: _maskUrlForError(originalUri.toString())),
       message: 'Too many redirects via DoH IP $ip',
     );
   }
@@ -1088,7 +1637,9 @@ class DohResolver {
     required ResponseType responseType,
     Duration? receiveTimeout,
   }) async {
-    var targetUri = originalUri;
+    final initial = _extractInitialUriAuth(originalUri, callerHeaders);
+    var targetUri = initial.cleanUri;
+    var activeHeaders = initial.headers;
     for (var hop = 0; hop < 4; hop++) {
       final isHttps = targetUri.scheme.toLowerCase() == 'https';
       final path = targetUri.path.isEmpty ? '/' : targetUri.path;
@@ -1101,7 +1652,7 @@ class DohResolver {
       final mergedHeaders = <String, String>{
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-        ...callerHeaders,
+        ...activeHeaders,
         'Host': targetUri.authority,
         'User-Agent': userAgent,
       };
@@ -1133,11 +1684,17 @@ class DohResolver {
       }
 
       final code = resp.statusCode;
-      if (code >= 300 && code < 400 && resp.location.isNotEmpty) {
+      if (_redirectStatusCodes.contains(code) && resp.location.isNotEmpty) {
         final next = targetUri.resolve(resp.location);
         if (next.host.toLowerCase() == originalUri.host.toLowerCase() ||
             next.host.isEmpty) {
-          targetUri = next;
+          final prepared = prepareRedirectRequest(
+            currentUri: targetUri,
+            nextUri: next,
+            headers: activeHeaders,
+          );
+          targetUri = prepared.nextUri;
+          activeHeaders = prepared.headers;
           continue;
         }
       }

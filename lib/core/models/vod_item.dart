@@ -8,6 +8,8 @@ class PlayEpisode {
     this.panFileToken = '',
     this.panFileName = '',
     this.panStoken = '',
+    this.siteKey = '',
+    this.playFlag = '',
   });
 
   final String name;
@@ -29,6 +31,12 @@ class PlayEpisode {
   /// Share page `stoken` bound to [panFileToken] during share expansion.
   final String panStoken;
 
+  /// Optional originating site key (used by CatVod JS spiders to invoke `play()`).
+  final String siteKey;
+
+  /// Optional originating route / play flag (passed as `flag` to spider `play()`).
+  final String playFlag;
+
   bool get isPanLink => panProvider.isNotEmpty;
 
   /// Whether this episode points to an already-expanded individual cloud file
@@ -44,6 +52,8 @@ class PlayEpisode {
     String? panFileToken,
     String? panFileName,
     String? panStoken,
+    String? siteKey,
+    String? playFlag,
   }) {
     return PlayEpisode(
       name: name ?? this.name,
@@ -54,6 +64,8 @@ class PlayEpisode {
       panFileToken: panFileToken ?? this.panFileToken,
       panFileName: panFileName ?? this.panFileName,
       panStoken: panStoken ?? this.panStoken,
+      siteKey: siteKey ?? this.siteKey,
+      playFlag: playFlag ?? this.playFlag,
     );
   }
 
@@ -66,6 +78,8 @@ class PlayEpisode {
         'panFileToken': panFileToken,
         'panFileName': panFileName,
         'panStoken': panStoken,
+        if (siteKey.isNotEmpty) 'siteKey': siteKey,
+        if (playFlag.isNotEmpty) 'playFlag': playFlag,
       };
 
   factory PlayEpisode.fromJson(Map<String, dynamic> json) {
@@ -78,6 +92,8 @@ class PlayEpisode {
       panFileToken: (json['panFileToken'] ?? '').toString(),
       panFileName: (json['panFileName'] ?? '').toString(),
       panStoken: (json['panStoken'] ?? '').toString(),
+      siteKey: (json['siteKey'] ?? '').toString(),
+      playFlag: (json['playFlag'] ?? '').toString(),
     );
   }
 }

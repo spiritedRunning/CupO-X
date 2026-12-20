@@ -51,13 +51,29 @@ class _LivePageState extends State<LivePage> {
   String _error = '';
   List<LiveGroup> _groups = const [];
   String _loadedUrl = '';
+  final FocusNode _errorRetryFocusNode = FocusNode(debugLabel: 'LiveErrorRetry');
 
   @override
   void initState() {
     super.initState();
     _autoPlayArmedForVisit = widget.isActiveTab;
-    widget.sourceManager.addListener(_onManagerChanged);
-    _syncAndLoad();
+  }
+
+  bool _visible = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final visible = TickerMode.valuesOf(context).enabled;
+    if (_visible == visible) return;
+    _visible = visible;
+    if (visible) {
+      widget.sourceManager.addListener(_syncAndLoad);
+      _syncAndLoad();
+      _maybeAutoPlayOnEnter();
+    } else {
+      widget.sourceManager.removeListener(_syncAndLoad);
+    }
   }
 
   @override
@@ -67,7 +83,7 @@ class _LivePageState extends State<LivePage> {
       // User just navigated into the Live tab from another tab: arm one-shot
       // auto-play for this visit.
       _autoPlayArmedForVisit = true;
-      _maybeAutoPlayOnEnter();
+      if (_visible) _maybeAutoPlayOnEnter();
     } else if (oldWidget.isActiveTab && !widget.isActiveTab) {
       // Leaving Live tab disarms pending auto-play until next entry.
       _autoPlayArmedForVisit = false;
@@ -76,20 +92,18 @@ class _LivePageState extends State<LivePage> {
 
   @override
   void dispose() {
-    widget.sourceManager.removeListener(_onManagerChanged);
+    _errorRetryFocusNode.dispose();
+    if (_visible) widget.sourceManager.removeListener(_syncAndLoad);
     super.dispose();
-  }
-
-  void _onManagerChanged() {
-    if (!mounted) return;
-    _syncAndLoad();
   }
 
   void _syncAndLoad() {
     final sources = widget.sourceManager.liveSources;
     final rev = widget.sourceManager.liveSourcesRevision;
     if (sources.isEmpty) {
+      _requestSeq++;
       setState(() {
+        _isLoading = false;
         _groups = const [];
         _loadedUrl = '';
         _loadedRevision = rev;
@@ -169,6 +183,14 @@ class _LivePageState extends State<LivePage> {
         _isLoading = false;
         _error = '加载直播源「${source.name}」失败：$e';
       });
+      if (widget.isActiveTab) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || _error.isEmpty) return;
+          if (_errorRetryFocusNode.canRequestFocus) {
+            _errorRetryFocusNode.requestFocus();
+          }
+        });
+      }
     }
   }
 
@@ -280,6 +302,8 @@ class _LivePageState extends State<LivePage> {
 
   @override
   Widget build(BuildContext context) {
+    // A rail preview is inactive until the user enters this slot.
+    if (_loadedRevision < 0) return const SizedBox.shrink();
     final isWide = CupoBreakpoints.isWide(context);
     final sources = widget.sourceManager.liveSources;
 
@@ -504,33 +528,32 @@ class _LivePageState extends State<LivePage> {
                               ),
                               const SizedBox(height: 16),
                               Wrap(
-                                spacing: 10,
+                                spacing: 12,
                                 runSpacing: 8,
                                 alignment: WrapAlignment.center,
                                 children: [
-                                  FilledButton.icon(
+                                  CupoTvActionButton(
                                     key: const ValueKey(
                                       'live_error_retry_load_btn',
                                     ),
+                                    focusNode: _errorRetryFocusNode,
+                                    autofocus: true,
+                                    variant: CupoTvActionButtonVariant.primary,
+                                    icon: Icons.refresh_rounded,
+                                    label: '重试加载',
                                     onPressed: () {
                                       final safeIdx = _selectedSourceIndex
                                           .clamp(0, sources.length - 1);
                                       _loadSource(safeIdx, sources[safeIdx]);
                                     },
-                                    icon: const Icon(
-                                      Icons.refresh_rounded,
-                                      size: 18,
-                                    ),
-                                    label: const Text('重试加载'),
                                   ),
-                                  OutlinedButton.icon(
+                                  CupoTvActionButton(
                                     key: const ValueKey('live_error_scan_btn'),
+                                    variant:
+                                        CupoTvActionButtonVariant.secondary,
+                                    icon: Icons.qr_code_2_rounded,
+                                    label: '手机扫码换源',
                                     onPressed: _showLiveLanPushDialog,
-                                    icon: const Icon(
-                                      Icons.qr_code_2_rounded,
-                                      size: 18,
-                                    ),
-                                    label: const Text('手机扫码换源'),
                                   ),
                                 ],
                               ),

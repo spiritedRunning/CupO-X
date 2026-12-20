@@ -1,9 +1,11 @@
 import AVFoundation
 import Cocoa
 import FlutterMacOS
+import JavaScriptCore
 
 class MainFlutterWindow: NSWindow {
   private var nativeEdrController: CupoMacNativeEdrController?
+  private var jsRuntimeController: CupoMacJsRuntimeController?
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -27,6 +29,9 @@ class MainFlutterWindow: NSWindow {
       CupoMacNativeEdrViewFactory(controller: controller),
       withId: "com.cupox.player/native_edr_view"
     )
+
+    let jsRegistrar = flutterViewController.registrar(forPlugin: "CupoJsRuntimePlugin")
+    self.jsRuntimeController = CupoMacJsRuntimeController(messenger: jsRegistrar.messenger)
 
     super.awakeFromNib()
   }
@@ -318,5 +323,165 @@ private final class CupoMacNativeEdrController: NSObject {
 
   deinit {
     teardownCurrentItem()
+  }
+}
+
+private final class CupoMacJsRuntimeController: NSObject {
+  private let channel: FlutterMethodChannel
+  private let queue = DispatchQueue(label: "com.cupo.x.mac_js_runtime")
+  private var contexts: [String: JSContext] = [:]
+  private var pendingCalls: [String: FlutterResult] = [:]
+  private var timers: [Int32: DispatchWorkItem] = [:]
+  private var timerSeq: Int32 = 1
+  private var callSeq: Int64 = 1
+
+  init(messenger: FlutterBinaryMessenger) {
+    self.channel = FlutterMethodChannel(
+      name: "com.cupo.x/js_runtime",
+      binaryMessenger: messenger
+    )
+    super.init()
+    channel.setMethodCallHandler { [weak self] call, result in
+      self?.handleMethodCall(call, result: result)
+    }
+  }
+
+  private func handleMethodCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    let args = call.arguments as? [String: Any]
+    switch call.method {
+    case "isAvailable":
+      result(true)
+
+    case "createContext":
+      let contextId = (args?["contextId"] as? String) ?? ""
+      let prelude = (args?["prelude"] as? String) ?? ""
+      let initialLocalJson = (args?["initialLocalJson"] as? String) ?? "{}"
+      if contextId.isEmpty {
+        result(FlutterError(code: "INVALID_ARGS", message: "contextId required", details: nil))
+        return
+      }
+      queue.async { [weak self] in
+        guard let self else { return }
+        guard let ctx = JSContext() else {
+          DispatchQueue.main.async {
+            result(FlutterError(code: "JSC_INIT_FAILED", message: "Failed to create JSContext", details: nil))
+          }
+          return
+        }
+        ctx.exceptionHandler = { _, _ in }
+
+        // setTimeout & clearTimeout polyfill for JSC
+        let setTimeoutBlock: @convention(block) (JSValue, Double) -> Int32 = { [weak self] fn, delayMs in
+          guard let self else { return 0 }
+          let tid = self.timerSeq
+          self.timerSeq = (self.timerSeq == Int32.max) ? 1 : (self.timerSeq + 1)
+          let delay = max(0.0, delayMs.isFinite ? delayMs : 0.0) / 1000.0
+          let item = DispatchWorkItem { [weak self] in
+            self?.timers.removeValue(forKey: tid)
+            fn.call(withArguments: [])
+          }
+          self.timers[tid] = item
+          self.queue.asyncAfter(deadline: .now() + delay, execute: item)
+          return tid
+        }
+        ctx.setObject(setTimeoutBlock, forKeyedSubscript: "setTimeout" as NSString)
+
+        let clearTimeoutBlock: @convention(block) (Int32) -> Void = { [weak self] tid in
+          guard let self else { return }
+          self.timers.removeValue(forKey: tid)?.cancel()
+        }
+        ctx.setObject(clearTimeoutBlock, forKeyedSubscript: "clearTimeout" as NSString)
+
+        let nativeReqBlock: @convention(block) (String, String, String) -> Void = { [weak self, weak ctx] reqId, url, optsJson in
+          guard let self else { return }
+          DispatchQueue.main.async {
+            self.channel.invokeMethod("hostReq", arguments: [
+              "url": url,
+              "optionsJson": optsJson,
+            ]) { [weak self, weak ctx] resp in
+              let respStr = (resp as? String) ?? "{\"code\":0,\"content\":\"\",\"headers\":{}}"
+              self?.queue.async {
+                ctx?.objectForKeyedSubscript("__cupoResolveReq")?.call(withArguments: [reqId, respStr])
+              }
+            }
+          }
+        }
+        ctx.setObject(nativeReqBlock, forKeyedSubscript: "__cupoNativeReq" as NSString)
+
+        let finishBlock: @convention(block) (String, String) -> Void = { [weak self] callId, payload in
+          guard let self else { return }
+          if let cb = self.pendingCalls.removeValue(forKey: callId) {
+            DispatchQueue.main.async {
+              cb(payload)
+            }
+          }
+        }
+        ctx.setObject(finishBlock, forKeyedSubscript: "__cupoFinish" as NSString)
+
+        ctx.setObject(initialLocalJson, forKeyedSubscript: "__cupoInitLocalJson" as NSString)
+        ctx.evaluateScript("try { globalThis.__cupoLocal = JSON.parse(__cupoInitLocalJson || '{}'); } catch (_) { globalThis.__cupoLocal = {}; }")
+        ctx.evaluateScript(prelude)
+        self.contexts[contextId] = ctx
+        DispatchQueue.main.async {
+          result(true)
+        }
+      }
+
+    case "evalAsync":
+      let contextId = (args?["contextId"] as? String) ?? ""
+      let script = (args?["script"] as? String) ?? ""
+      let timeoutMs = (args?["timeoutMs"] as? NSNumber)?.intValue ?? 25000
+      queue.async { [weak self] in
+        guard let self else { return }
+        guard let ctx = self.contexts[contextId] else {
+          DispatchQueue.main.async {
+            result(FlutterError(code: "NO_CONTEXT", message: "JSContext not found: \(contextId)", details: nil))
+          }
+          return
+        }
+        let callId = "c_\(self.callSeq)"
+        self.callSeq += 1
+        self.pendingCalls[callId] = result
+
+        self.queue.asyncAfter(deadline: .now() + .milliseconds(max(1000, timeoutMs))) { [weak self] in
+          guard let self else { return }
+          if let cb = self.pendingCalls.removeValue(forKey: callId) {
+            let errPayload = "{\"ok\":false,\"error\":\"JS execution timed out\"}"
+            DispatchQueue.main.async { cb(errPayload) }
+          }
+        }
+
+        ctx.setObject(script, forKeyedSubscript: "__cupoPendingScript" as NSString)
+        ctx.setObject(callId, forKeyedSubscript: "__cupoPendingCallId" as NSString)
+        let runner = """
+        (function() {
+          var __cid = __cupoPendingCallId;
+          var __src = __cupoPendingScript;
+          try {
+            var __fn = new Function(__src);
+            globalThis.__cupoRunAsync(__cid, async function() {
+              return await __fn();
+            });
+          } catch (e) {
+            globalThis.__cupoFinish(__cid, JSON.stringify({
+              ok: false,
+              error: e && e.stack ? String(e.stack) : String(e)
+            }));
+          }
+        })();
+        """
+        ctx.evaluateScript(runner)
+      }
+
+    case "disposeContext":
+      let contextId = (args?["contextId"] as? String) ?? ""
+      queue.async { [weak self] in
+        self?.contexts.removeValue(forKey: contextId)
+        DispatchQueue.main.async { result(nil) }
+      }
+
+    default:
+      result(FlutterMethodNotImplemented)
+    }
   }
 }

@@ -153,6 +153,8 @@ abstract final class DarwinBoundHttp {
     final cleanHeaders = Map<String, String>.from(headers);
     final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
     final acceptFuture = server.first;
+    // Prevent unhandled `Bad state: No element` when server closes early on connect failure.
+    acceptFuture.ignore();
     final replyPort = ReceivePort();
     Isolate? worker;
     Socket? localSock;

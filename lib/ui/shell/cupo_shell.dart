@@ -18,6 +18,7 @@ import '../pages/player_page.dart';
 import '../pages/search_page.dart';
 import '../pages/settings_page.dart';
 import '../theme/cupo_theme.dart';
+import '../widgets/multi_repo_switcher_dialog.dart';
 import '../widgets/tv_focusable.dart';
 
 class _NavDestination {
@@ -52,7 +53,7 @@ class CupoShell extends StatefulWidget {
   State<CupoShell> createState() => _CupoShellState();
 }
 
-class _CupoShellState extends State<CupoShell> {
+class _CupoShellState extends State<CupoShell> with WidgetsBindingObserver {
   static const List<_NavDestination> _destinations = [
     _NavDestination(
       label: '首页',
@@ -96,6 +97,8 @@ class _CupoShellState extends State<CupoShell> {
     _destinations.length,
     (i) => FocusNode(debugLabel: 'CupoRailTab_$i'),
   );
+  final FocusNode _repoSwitchNode =
+      FocusNode(debugLabel: 'CupoRailRepoSwitch');
   final FocusNode _siteSwitchNode =
       FocusNode(debugLabel: 'CupoRailSiteSwitch');
 
@@ -104,6 +107,19 @@ class _CupoShellState extends State<CupoShell> {
   final GlobalKey<SearchPageState> _searchPageKey =
       GlobalKey<SearchPageState>();
   int _selectedIndex = 0;
+  final _visited = <int>{0};
+  late bool _hasUpdate;
+  late (String?, bool, String) _navigation;
+
+  (String?, bool, String) get _navigationLabels {
+    final manager = widget.sourceManager;
+    return (
+      manager.activeSite?.name,
+      manager.isMultiRepo,
+      manager.activeRepoDisplayName
+    );
+  }
+
   int? _searchReturnTab;
   bool _railHovered = false;
   bool _railFocused = false;
@@ -124,15 +140,19 @@ class _CupoShellState extends State<CupoShell> {
 
   List<FocusNode> get _railOrderNodes => [
         ..._railItemNodes,
+        if (widget.sourceManager.isMultiRepo) _repoSwitchNode,
         _siteSwitchNode,
       ];
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     CupoFocusNavigationTracker.ensureInitialized();
     _syncRailFocusLock();
     widget.sourceManager.addListener(_onManagerChanged);
+    _hasUpdate = widget.sourceManager.updateService.hasUpdate;
+    _navigation = _navigationLabels;
     widget.sourceManager.updateService.addListener(_onUpdateChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _focusContentFirst();
@@ -149,10 +169,27 @@ class _CupoShellState extends State<CupoShell> {
       n.canRequestFocus = enabled;
       n.skipTraversal = !enabled;
     }
+    if (!widget.sourceManager.isMultiRepo) {
+      _repoSwitchNode.canRequestFocus = false;
+      _repoSwitchNode.skipTraversal = true;
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final sync = widget.sourceManager.lanHistorySync;
+    if (state == AppLifecycleState.resumed) {
+      unawaited(sync.start());
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached || state == AppLifecycleState.hidden) {
+      unawaited(sync.stop());
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(widget.sourceManager.lanHistorySync.stop());
     _tabFocusTimer?.cancel();
     _exitPromptTimer?.cancel();
     widget.sourceManager.removeListener(_onManagerChanged);
@@ -160,6 +197,7 @@ class _CupoShellState extends State<CupoShell> {
     for (final node in _railItemNodes) {
       node.dispose();
     }
+    _repoSwitchNode.dispose();
     _siteSwitchNode.dispose();
     _railScopeNode.dispose();
     _contentScopeNode.dispose();
@@ -167,13 +205,14 @@ class _CupoShellState extends State<CupoShell> {
   }
 
   void _onUpdateChanged() {
-    if (!mounted) return;
-    setState(() {});
+    final next = widget.sourceManager.updateService.hasUpdate;
+    if (next != _hasUpdate) setState(() => _hasUpdate = next);
   }
 
   void _onManagerChanged() {
     if (!mounted) return;
-    setState(() {});
+    final next = _navigationLabels;
+    if (_navigation != next) setState(() => _navigation = next);
     // During cold boot, HomePage initially renders only a loading spinner while
     // loadHome() fetches Douban / site posters. Pull initial focus onto the
     // first content CTA only once on boot; never re-pull focus later while the
@@ -288,6 +327,8 @@ class _CupoShellState extends State<CupoShell> {
 
   void _closeRailToContent({bool preferPreviousFocus = true}) {
     _tabFocusTimer?.cancel();
+    _visited.add(_selectedIndex);
+    if (_selectedIndex != 2) _searchReturnTab = null;
     final sameTab = _selectedIndex == _railOpenedFromTab;
     final restoreNode =
         preferPreviousFocus && sameTab ? _lastContentFocusNode : null;
@@ -306,6 +347,16 @@ class _CupoShellState extends State<CupoShell> {
     _focusContentFirst(preferredNode: restoreNode);
   }
 
+  void _cancelRailPreview() {
+    _tabFocusTimer?.cancel();
+    if (!_railFocused) return;
+    setState(() {
+      _selectedIndex = _railOpenedFromTab;
+      _railFocused = false;
+      _syncRailFocusLock();
+    });
+  }
+
   void _scheduleTabAutoSwitch(int index) {
     if (!_railFocused) return;
     _tabFocusTimer?.cancel();
@@ -313,10 +364,7 @@ class _CupoShellState extends State<CupoShell> {
     _tabFocusTimer = Timer(_railAutoSwitchDelay, () {
       if (!mounted || !_railFocused) return;
       if (_railItemNodes[index].hasFocus && _selectedIndex != index) {
-        setState(() {
-          _selectedIndex = index;
-          if (index != 2) _searchReturnTab = null;
-        });
+        setState(() => _selectedIndex = index);
       }
     });
   }
@@ -329,6 +377,7 @@ class _CupoShellState extends State<CupoShell> {
     _tabFocusTimer?.cancel();
     final changed = _selectedIndex != index;
     setState(() {
+      _visited.add(index);
       _selectedIndex = index;
       if (index != 2) _searchReturnTab = null;
       if (closeRail) {
@@ -352,6 +401,7 @@ class _CupoShellState extends State<CupoShell> {
       if (returnTab != null && returnTab != 2) {
         _searchReturnTab = returnTab;
       }
+      _visited.add(2);
       _selectedIndex = 2;
       _railFocused = false;
       _syncRailFocusLock();
@@ -419,14 +469,14 @@ class _CupoShellState extends State<CupoShell> {
 
     if (isTvActivateKey(key)) {
       final primary = FocusManager.instance.primaryFocus;
+      if (widget.sourceManager.isMultiRepo &&
+          (primary == _repoSwitchNode || _repoSwitchNode.hasFocus)) {
+        _cancelRailPreview();
+        _showMultiRepoSwitcherDialog();
+        return KeyEventResult.handled;
+      }
       if (primary == _siteSwitchNode || _siteSwitchNode.hasFocus) {
-        _tabFocusTimer?.cancel();
-        if (_railFocused) {
-          setState(() {
-            _railFocused = false;
-            _syncRailFocusLock();
-          });
-        }
+        _cancelRailPreview();
         _showSiteSwitcherDialog();
         return KeyEventResult.handled;
       }
@@ -562,6 +612,7 @@ class _CupoShellState extends State<CupoShell> {
               child: const Text('稍后再说'),
             ),
             FilledButton.icon(
+              autofocus: true,
               onPressed: () {
                 Navigator.of(ctx).pop();
                 _selectTab(5, closeRail: true, focusContent: true);
@@ -733,9 +784,25 @@ class _CupoShellState extends State<CupoShell> {
     await _playItemDirect(stub);
   }
 
+  Future<void> _showMultiRepoSwitcherDialog() async {
+    final msg = await showMultiRepoSwitcherDialog(
+      context,
+      sourceManager: widget.sourceManager,
+    );
+    if (!mounted) return;
+    if (msg != null && msg.isNotEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    }
+    setState(() => _railFocused = false);
+    _focusContentFirst();
+  }
+
   Future<void> _showSiteSwitcherDialog() async {
     final sites = widget.sourceManager.allBrowsableSites;
     final activeKey = widget.sourceManager.activeSite?.key ?? '';
+    final isMultiRepo = widget.sourceManager.isMultiRepo;
+    final activeRepoLabel = widget.sourceManager.activeRepoDisplayName;
+    var openRepoSwitcherAfterClose = false;
 
     await showDialog<void>(
       context: context,
@@ -835,6 +902,18 @@ class _CupoShellState extends State<CupoShell> {
           ),
         ),
         actions: [
+          if (isMultiRepo)
+            TextButton.icon(
+              key: const ValueKey('site_dialog_switch_repo_btn'),
+              onPressed: () {
+                openRepoSwitcherAfterClose = true;
+                Navigator.of(ctx).pop();
+              },
+              icon: const Icon(Icons.layers_rounded, size: 16),
+              label: Text(
+                activeRepoLabel.isNotEmpty ? '换仓 · $activeRepoLabel' : '切换仓库',
+              ),
+            ),
           TextButton(
             onPressed: () {
               Navigator.of(ctx).pop();
@@ -850,6 +929,10 @@ class _CupoShellState extends State<CupoShell> {
       ),
     );
     if (mounted) {
+      if (openRepoSwitcherAfterClose) {
+        await _showMultiRepoSwitcherDialog();
+        return;
+      }
       setState(() => _railFocused = false);
       _focusContentFirst();
     }
@@ -866,32 +949,49 @@ class _CupoShellState extends State<CupoShell> {
         onResumeHistory: _resumeHistory,
         onGoSettings: () => _selectTab(5, closeRail: true, focusContent: true),
       ),
-      BrowsePage(
-        key: _browsePageKey,
-        sourceManager: widget.sourceManager,
-        onOpenDetail: _openDetail,
-      ),
-      SearchPage(
-        key: _searchPageKey,
-        sourceManager: widget.sourceManager,
-        onOpenDetail: _openDetail,
-        onGoSettings: () => _selectTab(5, closeRail: true, focusContent: true),
-        externalQuery: _pendingSearchQuery,
-        externalQueryNonce: _searchQueryNonce,
-      ),
-      LibraryPage(
-        sourceManager: widget.sourceManager,
-        onResumeHistory: _resumeHistory,
-        onOpenDetail: _openDetail,
-      ),
-      LivePage(
-        sourceManager: widget.sourceManager,
-        isActiveTab: _selectedIndex == 4 && !_railFocused,
-        onGoSettings: () => _selectTab(5, closeRail: true, focusContent: true),
-      ),
-      SettingsPage(
-        sourceManager: widget.sourceManager,
-      ),
+      if (!_visited.contains(1))
+        const SizedBox.shrink()
+      else
+        BrowsePage(
+          key: _browsePageKey,
+          sourceManager: widget.sourceManager,
+          onOpenDetail: _openDetail,
+        ),
+      if (!_visited.contains(2))
+        const SizedBox.shrink()
+      else
+        SearchPage(
+          key: _searchPageKey,
+          sourceManager: widget.sourceManager,
+          onOpenDetail: _openDetail,
+          onGoSettings: () =>
+              _selectTab(5, closeRail: true, focusContent: true),
+          externalQuery: _pendingSearchQuery,
+          externalQueryNonce: _searchQueryNonce,
+        ),
+      if (!_visited.contains(3))
+        const SizedBox.shrink()
+      else
+        LibraryPage(
+          sourceManager: widget.sourceManager,
+          onResumeHistory: _resumeHistory,
+          onOpenDetail: _openDetail,
+        ),
+      if (!_visited.contains(4) && _selectedIndex != 4)
+        const SizedBox.shrink()
+      else
+        LivePage(
+          sourceManager: widget.sourceManager,
+          isActiveTab: _selectedIndex == 4 && !_railFocused,
+          onGoSettings: () =>
+              _selectTab(5, closeRail: true, focusContent: true),
+        ),
+      if (!_visited.contains(5))
+        const SizedBox.shrink()
+      else
+        SettingsPage(
+          sourceManager: widget.sourceManager,
+        ),
     ];
 
     // Strictly isolate hidden IndexedStack tabs so their offstage FocusNodes
@@ -903,7 +1003,10 @@ class _CupoShellState extends State<CupoShell> {
           skipTraversal: true,
           descendantsAreFocusable: i == _selectedIndex,
           descendantsAreTraversable: i == _selectedIndex,
-          child: rawPages[i],
+          child: TickerMode(
+            enabled: i == _selectedIndex && !_railFocused,
+            child: rawPages[i],
+          ),
         ),
     ];
 
@@ -930,7 +1033,7 @@ class _CupoShellState extends State<CupoShell> {
   }
 
   Widget _buildWideLayout(Widget content) {
-    final activeSiteName = widget.sourceManager.activeSite?.name ?? '未选站源';
+    final activeSiteName = _navigation.$1 ?? '未选站源';
     final viewPadding = MediaQuery.paddingOf(context);
     final leftInset = viewPadding.left;
     final topInset = viewPadding.top;
@@ -989,13 +1092,7 @@ class _CupoShellState extends State<CupoShell> {
                 descendantsAreTraversable: _railFocusable,
                 onKeyEvent: _handleRailKeyEvent,
                 onFocusChange: (hasFocus) {
-                  if (!hasFocus && _railFocused) {
-                    _tabFocusTimer?.cancel();
-                    setState(() {
-                      _railFocused = false;
-                      _syncRailFocusLock();
-                    });
-                  }
+                  if (!hasFocus) _cancelRailPreview();
                 },
                 child: ClipRect(
                   child: BackdropFilter(
@@ -1061,9 +1158,7 @@ class _CupoShellState extends State<CupoShell> {
                                 itemBuilder: (_, idx) {
                                   final dest = _destinations[idx];
                                   final selected = idx == _selectedIndex;
-                                  final showDot = idx == 5 &&
-                                      widget.sourceManager.updateService
-                                          .hasUpdate;
+                                  final showDot = idx == 5 && _hasUpdate;
                                   return _RailNavTile(
                                     focusNode: _railItemNodes[idx],
                                     canRequestFocus: _railFocusable,
@@ -1087,6 +1182,30 @@ class _CupoShellState extends State<CupoShell> {
                               ),
                             ),
 
+                            // Bottom quick multi-repo switcher (only in multi-repo mode)
+                            if (widget.sourceManager.isMultiRepo)
+                              Padding(
+                                padding:
+                                    const EdgeInsets.fromLTRB(10, 6, 10, 2),
+                                child: _RailNavTile(
+                                  key: const ValueKey('rail_quick_switch_repo_btn'),
+                                  focusNode: _repoSwitchNode,
+                                  canRequestFocus: _railFocusable,
+                                  skipTraversal: !_railFocusable,
+                                  icon: Icons.layers_rounded,
+                                  label:
+                                      '换仓 · ${widget.sourceManager.activeRepoDisplayName}',
+                                  selected: false,
+                                  expanded: _railExpanded,
+                                  accentIconColor: CupoColors.gold,
+                                  onFocusGained: () => _tabFocusTimer?.cancel(),
+                                  onTap: () {
+                                    _cancelRailPreview();
+                                    _showMultiRepoSwitcherDialog();
+                                  },
+                                ),
+                              ),
+
                             // Bottom quick site switcher (confirm-only, never
                             // auto-opens dialog when merely focused)
                             Padding(
@@ -1103,10 +1222,7 @@ class _CupoShellState extends State<CupoShell> {
                                 accentIconColor: CupoColors.gold,
                                 onFocusGained: () => _tabFocusTimer?.cancel(),
                                 onTap: () {
-                                  _tabFocusTimer?.cancel();
-                                  if (_railFocused) {
-                                    setState(() => _railFocused = false);
-                                  }
+                                  _cancelRailPreview();
                                   _showSiteSwitcherDialog();
                                 },
                               ),
@@ -1126,7 +1242,7 @@ class _CupoShellState extends State<CupoShell> {
   }
 
   Widget _buildMobileLayout(Widget content) {
-    final activeSiteName = widget.sourceManager.activeSite?.name ?? '导入站源';
+    final activeSiteName = _navigation.$1 ?? '导入站源';
     // Only Home (0) and Browse (1) keep the top cinema brand + site switcher bar;
     // Search / Library / Live / Settings reclaim those ~56px for content.
     final showMobileTopBar = _selectedIndex == 0 || _selectedIndex == 1;
@@ -1144,6 +1260,46 @@ class _CupoShellState extends State<CupoShell> {
                   children: [
                     const CupoBrandMark(logoSize: 28, fontSize: 17),
                     const Spacer(),
+                    if (widget.sourceManager.isMultiRepo) ...[
+                      InkWell(
+                        key: const ValueKey('mobile_quick_switch_repo_btn'),
+                        onTap: _showMultiRepoSwitcherDialog,
+                        borderRadius: BorderRadius.circular(20),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 6,
+                          ),
+                          decoration: BoxDecoration(
+                            color: CupoColors.gold.withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(20),
+                            border: Border.all(
+                              color: CupoColors.gold.withValues(alpha: 0.5),
+                            ),
+                          ),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.layers_rounded,
+                                size: 14,
+                                color: CupoColors.gold,
+                              ),
+                              SizedBox(width: 4),
+                              Text(
+                                '换仓',
+                                style: TextStyle(
+                                  color: CupoColors.gold,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                    ],
                     InkWell(
                       onTap: _showSiteSwitcherDialog,
                       borderRadius: BorderRadius.circular(20),
@@ -1219,8 +1375,7 @@ class _CupoShellState extends State<CupoShell> {
                             : _destinations[i].icon,
                         label: _destinations[i].label,
                         selected: i == _selectedIndex,
-                        showBadgeDot: i == 5 &&
-                            widget.sourceManager.updateService.hasUpdate,
+                        showBadgeDot: i == 5 && _hasUpdate,
                         onTap: () => _selectTab(i),
                       ),
                   ],
@@ -1236,6 +1391,7 @@ class _CupoShellState extends State<CupoShell> {
 
 class _RailNavTile extends StatefulWidget {
   const _RailNavTile({
+    super.key,
     required this.focusNode,
     required this.canRequestFocus,
     required this.skipTraversal,

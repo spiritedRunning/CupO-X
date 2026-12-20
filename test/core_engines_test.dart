@@ -1652,19 +1652,23 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       final url = await server.start();
       expect(server.isRunning, isTrue);
       final port = server.port!;
-      expect(url, contains(':$port/'));
+      final token = server.pairToken!;
+      expect(token.length, greaterThanOrEqualTo(24));
+      expect(url, contains(':$port/?token=$token'));
 
       final client = HttpClient();
       addTearDown(() => client.close(force: true));
 
-      // 1. GET / returns responsive Chinese push webpage
-      final getReq = await client.getUrl(Uri.parse('http://127.0.0.1:$port/'));
+      // 1. GET /?token=... returns responsive Chinese push webpage
+      final getReq =
+          await client.getUrl(Uri.parse('http://127.0.0.1:$port/?token=$token'));
       final getRes = await getReq.close();
       final html = await utf8.decodeStream(getRes);
       expect(getRes.statusCode, HttpStatus.ok);
       expect(html, contains('CupO-'));
       expect(html, contains('推送在线订阅 URL'));
       expect(html, contains('/api/push'));
+      expect(html, contains('X-CupO-Token'));
 
       // 2. POST /api/push with full subscription JSON applies sites + lives
       const sampleConfig = '''
@@ -1688,6 +1692,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       final postReq =
           await client.postUrl(Uri.parse('http://127.0.0.1:$port/api/push'));
       postReq.headers.contentType = ContentType.json;
+      postReq.headers.set(LanPushServer.tokenHeaderName, token);
       postReq.write(
         jsonEncode({
           'type': 'subscription_json',
@@ -1710,6 +1715,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       final cookieReq =
           await client.postUrl(Uri.parse('http://127.0.0.1:$port/api/push'));
       cookieReq.headers.contentType = ContentType.json;
+      cookieReq.headers.set(LanPushServer.tokenHeaderName, token);
       cookieReq.write(
         jsonEncode({'type': 'tmdb_token', 'value': 'demo_tmdb_key_123'}),
       );
@@ -1718,10 +1724,11 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       expect(cookieRes.statusCode, HttpStatus.ok);
       expect(storage.tmdbToken, 'demo_tmdb_key_123');
 
-      // 4. Malformed JSON returns 400
+      // 4. Malformed JSON with valid token returns 400
       final badReq =
           await client.postUrl(Uri.parse('http://127.0.0.1:$port/api/push'));
       badReq.headers.contentType = ContentType.json;
+      badReq.headers.set(LanPushServer.tokenHeaderName, token);
       badReq.write('{not valid json');
       final badRes = await badReq.close();
       final badJson =
@@ -4781,12 +4788,14 @@ https://live.example.invalid/zjtv.m3u8
         addTearDown(server.stop);
         await server.start();
         final port = server.port!;
+        final token = server.pairToken!;
 
         final client = HttpClient();
         addTearDown(() => client.close(force: true));
 
-        // 2. Verify GET / webpage contains live source import UI & /api/push/live
-        final pageReq = await client.getUrl(Uri.parse('http://127.0.0.1:$port/'));
+        // 2. Verify GET /?token=... webpage contains live source import UI & /api/push/live
+        final pageReq = await client
+            .getUrl(Uri.parse('http://127.0.0.1:$port/?token=$token'));
         final pageRes = await pageReq.close();
         final pageHtml = await utf8.decodeStream(pageRes);
         expect(pageRes.statusCode, HttpStatus.ok);
@@ -4802,6 +4811,7 @@ https://live.example.invalid/zjtv.m3u8
             Uri.parse('http://127.0.0.1:$port/api/push/live'),
           );
           req.headers.contentType = ContentType.json;
+          req.headers.set(LanPushServer.tokenHeaderName, token);
           req.write(jsonEncode(data));
           final res = await req.close();
           final body =
@@ -5723,7 +5733,7 @@ http://127.0.0.1/line3.m3u8|User-Agent=Mozilla/5.0 (Linux; Android 9)&Referer=ht
         final client = HttpClient();
         addTearDown(client.close);
         final req = await client.getUrl(
-          Uri.parse('http://127.0.0.1:${server.port}/'),
+          Uri.parse('http://127.0.0.1:${server.port}/?token=${server.pairToken}'),
         );
         final res = await req.close();
         final html = await utf8.decodeStream(res);
@@ -5821,6 +5831,15 @@ http://127.0.0.1/line3.m3u8|User-Agent=Mozilla/5.0 (Linux; Android 9)&Referer=ht
         ),
         LiveRemoteAction.back,
       );
+      expect(
+        LiveChannelNavigator.routeLiveKey(
+          LogicalKeyboardKey.contextMenu,
+          drawerOpen: false,
+          focusedOnOsdChild: false,
+          errorVisible: true,
+        ),
+        LiveRemoteAction.openDrawer,
+      );
 
       // Anti-loop backup line failover sequence: 0 -> 1 -> 2 -> null
       final tried = <int>{0};
@@ -5845,6 +5864,711 @@ http://127.0.0.1/line3.m3u8|User-Agent=Mozilla/5.0 (Linux; Android 9)&Referer=ht
       );
       expect(exhausted, isNull);
     });
+  });
+
+  group('v1.0.21 PC 4K Speed Engine (Keep-Alive reuse, AIMD recovery, HoL hedging, Hot cache & TUN direct bypass)', () {
+    test(
+      'exact 206 Range chunks wait for natural onDone and reuse Keep-Alive sockets across many chunks',
+      () async {
+        await HttpOverrides.runWithHttpOverrides(() async {
+          // 25 chunks (64KB first + 24 * 64KB) over maxConcurrency=4 -> TCP connections must stay tiny!
+          const chunkSz = 64 * 1024;
+          const totalSize = chunkSz * 25;
+          final payload = Uint8List(totalSize);
+          for (var i = 0; i < totalSize; i++) {
+            payload[i] = (i * 37 + (i >> 8) * 13) & 0xFF;
+          }
+
+          final uniqueClientPorts = <int>{};
+          var rangeRequests = 0;
+
+          final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          addTearDown(() => upstream.close(force: true));
+
+          upstream.listen((req) async {
+            final remotePort = req.connectionInfo?.remotePort;
+            if (remotePort != null) uniqueClientPorts.add(remotePort);
+
+            final res = req.response;
+            res.persistentConnection = true;
+            final rangeHeader = req.headers.value(HttpHeaders.rangeHeader) ?? '';
+            final match = RegExp(r'bytes=(\d+)-(\d*)').firstMatch(rangeHeader);
+            final start = match != null ? int.parse(match.group(1)!) : 0;
+            final end = (match != null && (match.group(2) ?? '').isNotEmpty)
+                ? int.parse(match.group(2)!).clamp(start, totalSize - 1)
+                : totalSize - 1;
+            final sliceLen = end - start + 1;
+            rangeRequests++;
+
+            res.statusCode = HttpStatus.partialContent;
+            res.headers.set(HttpHeaders.contentTypeHeader, 'video/x-matroska');
+            res.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+            res.headers.set(
+              HttpHeaders.contentRangeHeader,
+              'bytes $start-$end/$totalSize',
+            );
+            res.headers.set(HttpHeaders.contentLengthHeader, '$sliceLen');
+            res.add(Uint8List.sublistView(payload, start, end + 1));
+            await res.close();
+          });
+
+          final proxy = LocalStreamProxy(
+            firstChunkSize: chunkSz,
+            chunkSize: chunkSz,
+            maxConcurrency: 4,
+            maxBufferedChunks: 12,
+            maxMemoryBytes: 4 * 1024 * 1024,
+            probeReadBytes: 4096,
+          );
+          addTearDown(proxy.dispose);
+
+          final proxyUri = await proxy.registerStream(
+            upstreamUrl: 'http://127.0.0.1:${upstream.port}/keepalive_4k.mkv',
+            headers: const {},
+          );
+
+          final client = HttpClient()..autoUncompress = false;
+          addTearDown(() => client.close(force: true));
+
+          final req = await client.getUrl(proxyUri);
+          req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
+          final res = await req.close();
+          expect(res.statusCode, HttpStatus.partialContent);
+
+          final builder = BytesBuilder(copy: false);
+          await for (final c in res) {
+            builder.add(c);
+          }
+          final downloaded = builder.takeBytes();
+          expect(downloaded.length, totalSize);
+          expect(downloaded, orderedEquals(payload));
+
+          // 25+ Range requests served over <= 6 persistent TCP connections (proving Keep-Alive reuse!)
+          expect(rangeRequests, greaterThanOrEqualTo(25));
+          expect(uniqueClientPorts.length, lessThanOrEqualTo(6));
+        }, _DirectLoopbackHttpOverrides());
+      },
+    );
+
+    test(
+      'burst 429 collapses within 3s cooldown without dropping to 1 worker and AIMD recovers back to full 8 workers',
+      () async {
+        await HttpOverrides.runWithHttpOverrides(() async {
+          // 30 chunks of 32KB so after an initial burst of 429s, enough clean chunks complete for AIMD recovery.
+          const chunkSz = 32 * 1024;
+          const totalSize = chunkSz * 30;
+          final payload = Uint8List(totalSize);
+          for (var i = 0; i < totalSize; i++) {
+            payload[i] = (i * 17 + (i >> 7) * 29) & 0xFF;
+          }
+
+          var fakeNow = DateTime(2026, 12, 16, 14, 0, 0);
+          var injected429Burst = 0;
+          var cleanChunkResponses = 0;
+          final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          addTearDown(() => upstream.close(force: true));
+
+          upstream.listen((req) async {
+            final res = req.response;
+            final rangeHeader = req.headers.value(HttpHeaders.rangeHeader) ?? '';
+            final match = RegExp(r'bytes=(\d+)-(\d*)').firstMatch(rangeHeader);
+            final start = match != null ? int.parse(match.group(1)!) : 0;
+            final end = (match != null && (match.group(2) ?? '').isNotEmpty)
+                ? int.parse(match.group(2)!).clamp(start, totalSize - 1)
+                : totalSize - 1;
+
+            // Inject a simultaneous 429 storm on the first 6 non-probe chunk requests.
+            if (end - start + 1 == chunkSz && injected429Burst < 6) {
+              injected429Burst++;
+              res.statusCode = HttpStatus.tooManyRequests;
+              res.headers.contentType = ContentType.json;
+              res.write('{"code":429,"message":"too many requests"}');
+              await res.close();
+              return;
+            }
+            if (end - start + 1 == chunkSz) {
+              cleanChunkResponses++;
+              // Once all 6 burst 429s have been delivered and clean chunks resume,
+              // advance virtual clock past the 3s cooldown so post-cooldown AIMD
+              // climbs back to 8.
+              if (injected429Burst == 6 && cleanChunkResponses == 4) {
+                fakeNow = fakeNow.add(const Duration(seconds: 4));
+              }
+            }
+
+            res.statusCode = HttpStatus.partialContent;
+            res.headers.set(HttpHeaders.contentTypeHeader, 'video/mp4');
+            res.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+            res.headers.set(
+              HttpHeaders.contentRangeHeader,
+              'bytes $start-$end/$totalSize',
+            );
+            res.headers.set(HttpHeaders.contentLengthHeader, '${end - start + 1}');
+            res.add(Uint8List.sublistView(payload, start, end + 1));
+            await res.close();
+          });
+
+          final proxy = LocalStreamProxy(
+            firstChunkSize: chunkSz,
+            chunkSize: chunkSz,
+            maxConcurrency: 8,
+            maxBufferedChunks: 16,
+            maxMemoryBytes: 4 * 1024 * 1024,
+            probeReadBytes: 4096,
+            backoffCooldown: const Duration(seconds: 3),
+            aimdRecoveryChunks: 4,
+            aimdRecoveryBytes: chunkSz * 4,
+            clock: () => fakeNow,
+          );
+          addTearDown(proxy.dispose);
+
+          final proxyUri = await proxy.registerStream(
+            upstreamUrl: 'http://127.0.0.1:${upstream.port}/aimd_4k.mp4',
+            headers: const {},
+          );
+          final token = LocalStreamProxy.tokenFromUrl(proxyUri.toString());
+
+          final client = HttpClient()..autoUncompress = false;
+          addTearDown(() => client.close(force: true));
+
+          var minEffectiveObserved = 8;
+          final sampler = Timer.periodic(const Duration(milliseconds: 10), (_) {
+            final eff = proxy.getStats(token).effectiveConcurrency;
+            if (eff > 0 && eff < minEffectiveObserved) {
+              minEffectiveObserved = eff;
+            }
+          });
+
+          final req = await client.getUrl(proxyUri);
+          req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
+          final res = await req.close();
+          final builder = BytesBuilder(copy: false);
+          await for (final c in res) {
+            builder.add(c);
+          }
+          sampler.cancel();
+
+          final downloaded = builder.takeBytes();
+          expect(downloaded, orderedEquals(payload));
+          expect(injected429Burst, 6);
+          // Cooldown deduplication prevents 6 simultaneous 429s from collapsing 8 -> 1 (stays >= 4!).
+          expect(minEffectiveObserved, greaterThanOrEqualTo(4));
+          // After 30 clean chunks with aimdRecoveryChunks=4, AIMD climbs all the way back to 8!
+          final finalStats = proxy.getStats(token);
+          expect(finalStats.effectiveConcurrency, 8);
+          expect(finalStats.maxConcurrency, 8);
+        }, _DirectLoopbackHttpOverrides());
+      },
+    );
+
+    test(
+      'stalled head-of-line chunk triggers hedging request and recovers in milliseconds instead of waiting 25s',
+      () async {
+        await HttpOverrides.runWithHttpOverrides(() async {
+          const chunkSz = 32 * 1024;
+          const totalSize = chunkSz * 4;
+          final payload = Uint8List(totalSize);
+          for (var i = 0; i < totalSize; i++) {
+            payload[i] = (i * 23 + 7) & 0xFF;
+          }
+
+          var chunk0Requests = 0;
+          final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          addTearDown(() => upstream.close(force: true));
+
+          upstream.listen((req) async {
+            final res = req.response;
+            final rangeHeader = req.headers.value(HttpHeaders.rangeHeader) ?? '';
+            final match = RegExp(r'bytes=(\d+)-(\d*)').firstMatch(rangeHeader);
+            final start = match != null ? int.parse(match.group(1)!) : 0;
+            final end = (match != null && (match.group(2) ?? '').isNotEmpty)
+                ? int.parse(match.group(2)!).clamp(start, totalSize - 1)
+                : totalSize - 1;
+            final len = end - start + 1;
+
+            // Stall the very first chunk-0 fetch for 5 seconds; let hedged retry succeed instantly!
+            if (start == 0 && len == chunkSz) {
+              chunk0Requests++;
+              if (chunk0Requests == 1) {
+                await Future<void>.delayed(const Duration(seconds: 5));
+                try {
+                  await res.close();
+                } catch (_) {}
+                return;
+              }
+            }
+
+            res.statusCode = HttpStatus.partialContent;
+            res.headers.set(HttpHeaders.contentTypeHeader, 'video/mp4');
+            res.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+            res.headers.set(
+              HttpHeaders.contentRangeHeader,
+              'bytes $start-$end/$totalSize',
+            );
+            res.headers.set(HttpHeaders.contentLengthHeader, '$len');
+            res.add(Uint8List.sublistView(payload, start, end + 1));
+            await res.close();
+          });
+
+          final proxy = LocalStreamProxy(
+            firstChunkSize: chunkSz,
+            chunkSize: chunkSz,
+            maxConcurrency: 4,
+            probeReadBytes: 4096,
+            chunkTimeout: const Duration(seconds: 10),
+            hedgeDelay: const Duration(milliseconds: 120),
+            hedgeMinBytesPerSecond: 180 * 1024,
+          );
+          addTearDown(proxy.dispose);
+
+          final proxyUri = await proxy.registerStream(
+            upstreamUrl: 'http://127.0.0.1:${upstream.port}/hedged.mp4',
+            headers: const {},
+          );
+
+          final client = HttpClient()..autoUncompress = false;
+          addTearDown(() => client.close(force: true));
+
+          final sw = Stopwatch()..start();
+          final req = await client.getUrl(proxyUri);
+          req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
+          final res = await req.close();
+          final builder = BytesBuilder(copy: false);
+          await for (final c in res) {
+            builder.add(c);
+          }
+          sw.stop();
+
+          expect(builder.takeBytes(), orderedEquals(payload));
+          expect(chunk0Requests, greaterThanOrEqualTo(2));
+          expect(sw.elapsedMilliseconds, lessThan(2000));
+        }, _DirectLoopbackHttpOverrides());
+      },
+    );
+
+    test(
+      'cross-session shared hot block cache serves AVPlayer short Ranges and mpv seeks with 0 upstream re-fetch',
+      () async {
+        await HttpOverrides.runWithHttpOverrides(() async {
+          const chunkSz = 64 * 1024;
+          const totalSize = chunkSz * 6;
+          final payload = Uint8List(totalSize);
+          for (var i = 0; i < totalSize; i++) {
+            payload[i] = (i * 41 + (i >> 6) * 5) & 0xFF;
+          }
+
+          var upstreamDataRequests = 0;
+          var reFetchInsideCachedPrefix = 0;
+          var firstPhaseDone = false;
+          final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          addTearDown(() => upstream.close(force: true));
+
+          upstream.listen((req) async {
+            final res = req.response;
+            final rangeHeader = req.headers.value(HttpHeaders.rangeHeader) ?? '';
+            final match = RegExp(r'bytes=(\d+)-(\d*)').firstMatch(rangeHeader);
+            final start = match != null ? int.parse(match.group(1)!) : 0;
+            final end = (match != null && (match.group(2) ?? '').isNotEmpty)
+                ? int.parse(match.group(2)!).clamp(start, totalSize - 1)
+                : totalSize - 1;
+            final len = end - start + 1;
+            if (len > 4096) {
+              upstreamDataRequests++;
+              if (firstPhaseDone && start < chunkSz * 3) {
+                reFetchInsideCachedPrefix++;
+              }
+            }
+
+            res.statusCode = HttpStatus.partialContent;
+            res.headers.set(HttpHeaders.contentTypeHeader, 'video/mp4');
+            res.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+            res.headers.set(
+              HttpHeaders.contentRangeHeader,
+              'bytes $start-$end/$totalSize',
+            );
+            res.headers.set(HttpHeaders.contentLengthHeader, '$len');
+            res.add(Uint8List.sublistView(payload, start, end + 1));
+            await res.close();
+          });
+
+          final proxy = LocalStreamProxy(
+            firstChunkSize: chunkSz,
+            chunkSize: chunkSz,
+            maxConcurrency: 4,
+            probeReadBytes: 4096,
+            hotCacheMaxBytes: 2 * 1024 * 1024,
+          );
+          addTearDown(proxy.dispose);
+
+          final proxyUri = await proxy.registerStream(
+            upstreamUrl: 'http://127.0.0.1:${upstream.port}/avplayer_hot.mp4',
+            headers: const {},
+          );
+          final token = LocalStreamProxy.tokenFromUrl(proxyUri.toString());
+
+          final client = HttpClient()..autoUncompress = false;
+          addTearDown(() => client.close(force: true));
+
+          Future<Uint8List> fetchRange(int start, int end) async {
+            final r = await client.getUrl(proxyUri);
+            r.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-$end');
+            final resp = await r.close();
+            expect(resp.statusCode, HttpStatus.partialContent);
+            final b = BytesBuilder(copy: false);
+            await for (final c in resp) {
+              b.add(c);
+            }
+            return b.takeBytes();
+          }
+
+          // First session fetches [0..196607] (3 chunks), populating the shared hot cache.
+          final first = await fetchRange(0, chunkSz * 3 - 1);
+          expect(first, orderedEquals(Uint8List.sublistView(payload, 0, chunkSz * 3)));
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          expect(upstreamDataRequests, 3);
+          firstPhaseDone = true;
+
+          // Subsequent AVPlayer-style short Range + overlapping seek inside [0..196607]
+          // must hit shared hot cache in memory with ZERO re-fetch of [0..196607],
+          // while lookahead may proactively warm forward blocks beyond chunk 3!
+          final sub1 = await fetchRange(16 * 1024, 96 * 1024 - 1);
+          expect(
+            sub1,
+            orderedEquals(Uint8List.sublistView(payload, 16 * 1024, 96 * 1024)),
+          );
+          final sub2 = await fetchRange(chunkSz, chunkSz * 2 + 16 * 1024 - 1);
+          expect(
+            sub2,
+            orderedEquals(
+              Uint8List.sublistView(payload, chunkSz, chunkSz * 2 + 16 * 1024),
+            ),
+          );
+
+          expect(reFetchInsideCachedPrefix, 0);
+          final stats = proxy.getStats(token);
+          expect(stats.hotCacheHits, greaterThanOrEqualTo(2));
+          expect(stats.hotCacheBytes, greaterThan(0));
+        }, _DirectLoopbackHttpOverrides());
+      },
+    );
+
+    test(
+      'DohResolver filters Windows/macOS TUN virtual interfaces (wintun/clash/mihomo/sing-box/meta/nekoray/v2ray) and forces DIRECT for domestic cloud hosts',
+      () {
+        final filtered = DohResolver.filterPhysicalIpv4Interfaces([
+          (name: 'Wintun Userspace Tunnel', address: InternetAddress('198.18.0.1')),
+          (name: 'Clash Meta TUN', address: InternetAddress('172.19.0.1')),
+          (name: 'mihomo-tun0', address: InternetAddress('10.0.0.2')),
+          (name: 'sing-box', address: InternetAddress('172.18.0.1')),
+          (name: 'Meta', address: InternetAddress('10.255.0.1')),
+          (name: 'nekoray-tun', address: InternetAddress('172.20.0.1')),
+          (name: 'v2rayN-TUN', address: InternetAddress('172.21.0.1')),
+          (name: 'vEthernet (WSL)', address: InternetAddress('172.28.16.1')),
+          (name: 'utun4', address: InternetAddress('10.8.0.2')),
+          (name: '以太网', address: InternetAddress('192.168.1.50')),
+          (name: 'en0', address: InternetAddress('192.168.1.88')),
+        ]);
+        expect(filtered.map((e) => e.name).toList(), ['en0', '以太网']);
+
+        // Domestic cloud-drive API & CDN hosts must always resolve to DIRECT.
+        for (final host in [
+          'drive-pc.quark.cn',
+          'dl-pc1.quark.cn',
+          'pc-api.uc.cn',
+          'd.pcs.baidu.com',
+          'bd-dx01.baidupcs.com',
+          'pan.baidu.com',
+          'api.aliyundrive.com',
+          'img.alicdn.com',
+        ]) {
+          expect(DohResolver.isDomesticCloudDriveHost(host), isTrue, reason: host);
+          expect(
+            DohResolver.proxyDirectiveForUri(Uri.parse('https://$host/file')),
+            'DIRECT',
+            reason: host,
+          );
+        }
+
+        // Unrelated external hosts must NOT be misclassified as domestic cloud hosts.
+        expect(DohResolver.isDomesticCloudDriveHost('api.github.com'), isFalse);
+        expect(DohResolver.isDomesticCloudDriveHost('evilquark.cn'), isFalse);
+      },
+    );
+  });
+
+  group('v1.0.22 Non-VIP Cloud Full-Speed Engine (24-way 512KB sprint, 8s idle timeout & 4-way HLS TS prefetch)', () {
+    test(
+      'non-VIP 24-way 512KB sprint + 8s idle timeout achieves >= 3.0 MB/s aggregate throughput with 0 timeouts under 150 KB/s per-connection throttling',
+      () async {
+        await HttpOverrides.runWithHttpOverrides(() async {
+          // 12 MB payload (256 KB first chunk + 23 * 512 KB + 256 KB tail = 25 chunks)
+          // Strictly throttled to ~150 KB/s per TCP connection (16 KB every 105 ms).
+          // Under old 4 MB / 25s total timeout, 4096 KB / 150 KB/s = 27.3s > 25s -> guaranteed timeout!
+          // Under new non-VIP 24-way 512 KB sprint + 8s idle timeout -> ~3.4s total (~3.5 MB/s), 0 aborts!
+          const totalSize = 12 * 1024 * 1024;
+          final payload = Uint8List(totalSize);
+          for (var i = 0; i < totalSize; i += 257) {
+            payload[i] = (i * 19 + 3) & 0xFF;
+          }
+
+          var upstreamAborted = 0;
+          var dataChunkCount = 0;
+          var activeConns = 0;
+          var peakActiveConns = 0;
+
+          final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          addTearDown(() => upstream.close(force: true));
+
+          upstream.listen((req) async {
+            final res = req.response;
+            res.bufferOutput = false;
+            res.persistentConnection = true;
+            final rangeHeader = req.headers.value(HttpHeaders.rangeHeader) ?? '';
+            final match = RegExp(r'bytes=(\d+)-(\d*)').firstMatch(rangeHeader);
+            final start = match != null ? int.parse(match.group(1)!) : 0;
+            final end = (match != null && (match.group(2) ?? '').isNotEmpty)
+                ? int.parse(match.group(2)!).clamp(start, totalSize - 1)
+                : totalSize - 1;
+            final sliceLen = end - start + 1;
+
+            res.statusCode = HttpStatus.partialContent;
+            res.headers.set(HttpHeaders.contentTypeHeader, 'video/x-matroska');
+            res.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+            res.headers.set(
+              HttpHeaders.contentRangeHeader,
+              'bytes $start-$end/$totalSize',
+            );
+            res.headers.set(HttpHeaders.contentLengthHeader, '$sliceLen');
+
+            // Initial probe (<= 64 KB) responds immediately.
+            if (sliceLen <= 64 * 1024) {
+              res.add(Uint8List.sublistView(payload, start, end + 1));
+              await res.close();
+              return;
+            }
+
+            dataChunkCount++;
+            activeConns++;
+            if (activeConns > peakActiveConns) peakActiveConns = activeConns;
+
+            // Strict ~150 KB/s per-connection throttle: 16 KB every 105 ms (~152 KB/s).
+            const step = 16 * 1024;
+            var pos = start;
+            try {
+              while (pos <= end) {
+                final nextEnd = (pos + step - 1) > end ? end : (pos + step - 1);
+                res.add(Uint8List.sublistView(payload, pos, nextEnd + 1));
+                pos = nextEnd + 1;
+                if (pos <= end) {
+                  await Future<void>.delayed(const Duration(milliseconds: 105));
+                }
+              }
+              await res.close();
+            } catch (_) {
+              upstreamAborted++;
+            } finally {
+              activeConns--;
+            }
+          });
+
+          final proxy = LocalStreamProxy(
+            nonVipConcurrency: 24,
+            idleChunkTimeout: const Duration(seconds: 8),
+            chunkTimeout: const Duration(seconds: 60),
+            probeReadBytes: 4096,
+          );
+          addTearDown(proxy.dispose);
+
+          final proxyUri = await proxy.registerStream(
+            upstreamUrl: 'http://127.0.0.1:${upstream.port}/nonvip_4k.mkv',
+            headers: const {'Cookie': '__puus=free_user_token'},
+            isVip: false,
+          );
+          final token = LocalStreamProxy.tokenFromUrl(proxyUri.toString());
+
+          final client = HttpClient()..autoUncompress = false;
+          addTearDown(() => client.close(force: true));
+
+          final sw = Stopwatch()..start();
+          final req = await client.getUrl(proxyUri);
+          req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
+          final res = await req.close();
+          expect(res.statusCode, HttpStatus.partialContent);
+
+          final builder = BytesBuilder(copy: false);
+          await for (final c in res) {
+            builder.add(c);
+          }
+          sw.stop();
+
+          final downloaded = builder.takeBytes();
+          expect(downloaded.length, totalSize);
+          expect(downloaded, orderedEquals(payload));
+
+          final mbPerSec =
+              (totalSize / (1024 * 1024)) / (sw.elapsedMilliseconds / 1000.0);
+          final stats = proxy.getStats(token);
+          expect(stats.isNonVipBoost, isTrue);
+          expect(stats.maxConcurrency, greaterThanOrEqualTo(24));
+          expect(peakActiveConns, greaterThanOrEqualTo(16));
+          expect(upstreamAborted, 0);
+          expect(dataChunkCount, 25); // 256KB + 23*512KB + 256KB = 25 chunks, 0 retries!
+          expect(
+            mbPerSec,
+            greaterThanOrEqualTo(3.0),
+            reason:
+                'Measured non-VIP 24-way aggregate throughput: ${mbPerSec.toStringAsFixed(2)} MB/s '
+                '(${sw.elapsedMilliseconds} ms, peakConns=$peakActiveConns)',
+          );
+        }, _DirectLoopbackHttpOverrides());
+      },
+    );
+
+    test(
+      'HLS /hls/seg triggers 4-way async TS prefetch (seg_1..seg_4) for 0ms memory hit and PanResolver proxies authenticated Quark/UC m3u8',
+      () async {
+        await HttpOverrides.runWithHttpOverrides(() async {
+          const segSize = 64 * 1024;
+          final segPayloads = <String, Uint8List>{};
+          final segFetchCount = <String, int>{};
+          for (var i = 0; i < 6; i++) {
+            final name = 'seg_$i.ts';
+            final data = Uint8List(segSize);
+            for (var j = 0; j < segSize; j++) {
+              data[j] = ((i + 1) * 31 + j) & 0xFF;
+            }
+            segPayloads[name] = data;
+            segFetchCount[name] = 0;
+          }
+
+          final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          addTearDown(() => upstream.close(force: true));
+
+          upstream.listen((req) async {
+            final res = req.response;
+            final path = req.uri.path;
+            if (path == '/v2/index.m3u8') {
+              res.statusCode = HttpStatus.ok;
+              res.headers.set(
+                HttpHeaders.contentTypeHeader,
+                'application/vnd.apple.mpegurl',
+              );
+              final buf = StringBuffer('#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n');
+              for (var i = 0; i < 6; i++) {
+                buf.writeln('#EXTINF:6.0,');
+                buf.writeln('seg_$i.ts');
+              }
+              buf.writeln('#EXT-X-ENDLIST');
+              res.write(buf.toString());
+              await res.close();
+              return;
+            }
+            final segName = path.split('/').last;
+            final data = segPayloads[segName];
+            if (data != null) {
+              segFetchCount[segName] = (segFetchCount[segName] ?? 0) + 1;
+              res.statusCode = HttpStatus.ok;
+              res.headers.set(HttpHeaders.contentTypeHeader, 'video/mp2t');
+              res.headers.set(HttpHeaders.contentLengthHeader, '${data.length}');
+              res.add(data);
+              await res.close();
+              return;
+            }
+            res.statusCode = HttpStatus.notFound;
+            await res.close();
+          });
+
+          final proxy = LocalStreamProxy(
+            hlsPrefetchCount: 4,
+            hlsCacheMaxBytes: 4 * 1024 * 1024,
+          );
+          addTearDown(proxy.dispose);
+
+          // 1. Verify PanResolver routes authenticated Quark/UC `.m3u8` through LocalStreamProxy.
+          SharedPreferences.setMockInitialValues({});
+          final tempDir = Directory.systemTemp.createTempSync('cupox_hls_prefetch_');
+          addTearDown(() => tempDir.deleteSync(recursive: true));
+          final storage = StorageService(supportDirectory: tempDir);
+          await storage.init();
+          final resolver = PanResolver(storage: storage, streamProxy: proxy);
+
+          final preparedQuarkHls = await resolver.prepareStreamForPlayback(
+            url: 'https://dl-pc.quark.cn/v2/transcode/index.m3u8',
+            headers: const {
+              'Cookie': '__puus=tok1',
+              'Referer': 'https://pan.quark.cn/',
+            },
+            qualityLabel: '4K 流畅',
+            useLocalProxy: true,
+            isVip: false,
+          );
+          expect(preparedQuarkHls.isProxied, isTrue);
+          expect(preparedQuarkHls.url, contains('/hls.m3u8?token='));
+          await resolver.releaseProxyStream(preparedQuarkHls.proxyToken);
+
+          // 2. Register local HLS playlist, fetch seg_0.ts -> triggers seg_1..seg_4 prefetch!
+          final hlsUri = await proxy.registerStream(
+            upstreamUrl: 'http://127.0.0.1:${upstream.port}/v2/index.m3u8',
+            headers: const {'Cookie': '__puus=tok1'},
+          );
+          final token = LocalStreamProxy.tokenFromUrl(hlsUri.toString());
+
+          final client = HttpClient()..autoUncompress = false;
+          addTearDown(() => client.close(force: true));
+
+          final m3u8Req = await client.getUrl(hlsUri);
+          final m3u8Res = await m3u8Req.close();
+          final rewritten = await utf8.decodeStream(m3u8Res);
+          final segLocalUrls = rewritten
+              .split('\n')
+              .map((l) => l.trim())
+              .where((l) => l.startsWith('http://127.0.0.1:') && l.contains('/hls/seg'))
+              .toList();
+          expect(segLocalUrls.length, 6);
+
+          Future<Uint8List> getBytes(String url) async {
+            final r = await client.getUrl(Uri.parse(url));
+            final resp = await r.close();
+            expect(resp.statusCode, HttpStatus.ok);
+            final b = BytesBuilder(copy: false);
+            await for (final c in resp) {
+              b.add(c);
+            }
+            return b.takeBytes();
+          }
+
+          // Request seg_0.ts -> automatically launches async 4-way prefetch for seg_1..seg_4.
+          final got0 = await getBytes(segLocalUrls[0]);
+          expect(got0, orderedEquals(segPayloads['seg_0.ts']!));
+
+          // Wait briefly for loopback prefetch of seg_1..seg_4 to land in LRU cache.
+          await Future<void>.delayed(const Duration(milliseconds: 120));
+          expect(segFetchCount['seg_1.ts'], 1);
+          expect(segFetchCount['seg_2.ts'], 1);
+          expect(segFetchCount['seg_3.ts'], 1);
+          expect(segFetchCount['seg_4.ts'], 1);
+
+          // Now request seg_1.ts, seg_2.ts, seg_3.ts -> served in 0ms from memory with ZERO upstream re-fetch!
+          final sw = Stopwatch()..start();
+          final got1 = await getBytes(segLocalUrls[1]);
+          final got2 = await getBytes(segLocalUrls[2]);
+          final got3 = await getBytes(segLocalUrls[3]);
+          sw.stop();
+
+          expect(got1, orderedEquals(segPayloads['seg_1.ts']!));
+          expect(got2, orderedEquals(segPayloads['seg_2.ts']!));
+          expect(got3, orderedEquals(segPayloads['seg_3.ts']!));
+          expect(segFetchCount['seg_1.ts'], 1);
+          expect(segFetchCount['seg_2.ts'], 1);
+          expect(segFetchCount['seg_3.ts'], 1);
+
+          final stats = proxy.getStats(token);
+          expect(stats.hlsCacheHits, greaterThanOrEqualTo(3));
+          expect(stats.hlsCacheBytes, greaterThan(0));
+          expect(sw.elapsedMilliseconds, lessThan(500));
+        }, _DirectLoopbackHttpOverrides());
+      },
+    );
   });
 }
 

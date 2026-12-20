@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -14,7 +15,18 @@ class ProxyStreamStats {
     required this.activeWorkers,
     required this.bufferedBytes,
     required this.totalBytes,
+    this.effectiveConcurrency = 0,
+    this.maxConcurrency = 0,
+    this.chunkSize = 0,
+    this.maxBufferedChunks = 0,
+    this.hotCacheBytes = 0,
+    this.hotCacheHits = 0,
+    this.hlsCacheBytes = 0,
+    this.hlsCacheHits = 0,
+    this.isNonVipBoost = false,
+    this.hedgeCount = 0,
     this.strippedPrefixBytes = 0,
+    this.doviScanBytes = 0,
     this.doviProfile,
     this.container,
   });
@@ -23,7 +35,18 @@ class ProxyStreamStats {
   final int activeWorkers;
   final int bufferedBytes;
   final int totalBytes;
+  final int effectiveConcurrency;
+  final int maxConcurrency;
+  final int chunkSize;
+  final int maxBufferedChunks;
+  final int hotCacheBytes;
+  final int hotCacheHits;
+  final int hlsCacheBytes;
+  final int hlsCacheHits;
+  final bool isNonVipBoost;
+  final int hedgeCount;
   final int strippedPrefixBytes;
+  final int doviScanBytes;
   final int? doviProfile;
   final String? container;
 
@@ -70,34 +93,140 @@ class DetectedMediaContainer {
 /// - Strict sliding-window memory ceiling (<= 24 MB, max 10 buffered chunks).
 class LocalStreamProxy {
   LocalStreamProxy({
-    this.firstChunkSize = defaultFirstChunkSize,
-    this.chunkSize = defaultChunkSize,
-    this.maxConcurrency = defaultMaxConcurrency,
+    int? firstChunkSize,
+    int? chunkSize,
+    int? maxConcurrency,
     this.multiMirrorConcurrency = defaultMultiMirrorConcurrency,
-    this.maxBufferedChunks = defaultMaxBufferedChunks,
-    this.maxMemoryBytes = defaultMaxMemoryBytes,
+    int? nonVipConcurrency,
+    int? quarkNonVipConcurrency,
+    int? quarkNonVipPeakConcurrency,
+    int? maxBufferedChunks,
+    int? maxMemoryBytes,
+    int? hotCacheMaxBytes,
+    int? hlsCacheMaxBytes,
+    this.hlsPrefetchCount = defaultHlsPrefetchCount,
+    this.backoffCooldown = defaultBackoffCooldown,
+    this.aimdRecoveryChunks = defaultAimdRecoveryChunks,
+    this.aimdRecoveryBytes = defaultAimdRecoveryBytes,
+    Duration? hedgeDelay,
+    double? hedgeMinBytesPerSecond,
     this.maxRedirects = 6,
     this.maxChunkRetries = 4,
     this.connectTimeout = const Duration(seconds: 12),
-    this.chunkTimeout = const Duration(seconds: 25),
+    this.idleChunkTimeout = defaultIdleChunkTimeout,
+    this.chunkTimeout = defaultMaxChunkWallTimeout,
     this.probeReadBytes = defaultProbeReadBytes,
     DohResolver? dohResolver,
-  })  : dohResolver = dohResolver ?? DohResolver(),
-        assert(firstChunkSize > 0),
-        assert(chunkSize > 0),
-        assert(maxConcurrency > 0),
+    DateTime Function()? clock,
+    bool? isDesktopOverride,
+  })  : _isDesktop = isDesktopOverride ?? _isDesktopPlatform,
+        _clock = clock ?? DateTime.now,
+        hasCustomFirstChunkSize = firstChunkSize != null,
+        hasCustomChunkSize = chunkSize != null,
+        hasCustomMaxConcurrency = maxConcurrency != null,
+        hasCustomMaxBufferedChunks = maxBufferedChunks != null,
+        hasCustomHedgeConfig =
+            hedgeDelay != null || hedgeMinBytesPerSecond != null,
+        firstChunkSize = firstChunkSize ?? defaultFirstChunkSize,
+        chunkSize = chunkSize ??
+            ((isDesktopOverride ?? _isDesktopPlatform)
+                ? desktopDefaultChunkSize
+                : defaultChunkSize),
+        maxConcurrency = maxConcurrency ?? defaultMaxConcurrency,
+        nonVipConcurrency = nonVipConcurrency ??
+            ((isDesktopOverride ?? _isDesktopPlatform)
+                ? defaultNonVipDesktopConcurrency
+                : defaultNonVipMobileConcurrency),
+        quarkNonVipConcurrency = quarkNonVipConcurrency ??
+            ((isDesktopOverride ?? _isDesktopPlatform)
+                ? defaultQuarkNonVipDesktopConcurrency
+                : defaultQuarkNonVipMobileConcurrency),
+        quarkNonVipPeakConcurrency =
+            quarkNonVipPeakConcurrency ?? defaultQuarkNonVipPeakConcurrency,
+        maxBufferedChunks = maxBufferedChunks ?? defaultMaxBufferedChunks,
+        maxMemoryBytes = maxMemoryBytes ??
+            ((isDesktopOverride ?? _isDesktopPlatform)
+                ? desktopDefaultMaxMemoryBytes
+                : defaultMaxMemoryBytes),
+        hotCacheMaxBytes = hotCacheMaxBytes ??
+            ((isDesktopOverride ?? _isDesktopPlatform)
+                ? desktopHotCacheMaxBytes
+                : defaultHotCacheMaxBytes),
+        hlsCacheMaxBytes = hlsCacheMaxBytes ??
+            ((isDesktopOverride ?? _isDesktopPlatform)
+                ? desktopHlsCacheMaxBytes
+                : defaultHlsCacheMaxBytes),
+        hedgeDelay = hedgeDelay ?? defaultHedgeDelay,
+        hedgeMinBytesPerSecond =
+            hedgeMinBytesPerSecond ?? defaultHedgeMinBytesPerSecond,
+        dohResolver = dohResolver ?? DohResolver(),
         assert(multiMirrorConcurrency > 0),
-        assert(maxBufferedChunks > 0),
-        assert(maxMemoryBytes > 0),
-        assert(probeReadBytes > 0);
+        assert(probeReadBytes > 0),
+        assert(aimdRecoveryChunks > 0),
+        assert(aimdRecoveryBytes > 0),
+        assert(hlsPrefetchCount >= 0) {
+    assert(this.firstChunkSize > 0);
+    assert(this.chunkSize > 0);
+    assert(this.maxConcurrency > 0);
+    assert(this.nonVipConcurrency > 0);
+    assert(this.quarkNonVipConcurrency > 0);
+    assert(this.quarkNonVipPeakConcurrency > 0);
+    assert(this.maxBufferedChunks > 0);
+    assert(this.maxMemoryBytes > 0);
+    assert(this.hotCacheMaxBytes >= 0);
+    assert(this.hlsCacheMaxBytes >= 0);
+  }
 
-  static const int defaultFirstChunkSize = 512 * 1024; // 512 KB first-frame sprint
-  static const int defaultChunkSize = 1 * 1024 * 1024; // 1 MB per concurrent piece
-  static const int defaultMaxConcurrency = 8; // 8 parallel TCP connections (single host)
+  static bool get _isDesktopPlatform =>
+      Platform.isMacOS || Platform.isWindows || Platform.isLinux;
+
+  static const int defaultFirstChunkSize = 512 * 1024; // 512 KB VIP first-frame sprint
+  static const int defaultChunkSize = 2 * 1024 * 1024; // 2 MB VIP piece (mobile)
+  static const int desktopDefaultChunkSize = 4 * 1024 * 1024; // 4 MB VIP piece (desktop)
+  static const int defaultMaxConcurrency = 8; // 8 parallel TCP connections (VIP single host)
   static const int defaultMultiMirrorConcurrency = 16; // 16 parallel across CDN mirrors
-  static const int defaultMaxBufferedChunks = 20; // ~20 MB forward window
-  static const int defaultMaxMemoryBytes = 32 * 1024 * 1024; // 32 MB hard cap
+  static const int defaultMaxBufferedChunks = 24; // sliding-window chunks (VIP)
+  static const int defaultMaxMemoryBytes = 32 * 1024 * 1024; // 32 MB mobile cap
+  static const int desktopDefaultMaxMemoryBytes = 64 * 1024 * 1024; // 64 MB desktop cap
+  static const int defaultHotCacheMaxBytes = 16 * 1024 * 1024; // 16 MB shared hot cache (mobile)
+  static const int desktopHotCacheMaxBytes = 24 * 1024 * 1024; // 24 MB shared hot cache (desktop)
+  static const int defaultHlsCacheMaxBytes = 16 * 1024 * 1024; // 16 MB HLS TS cache (mobile)
+  static const int desktopHlsCacheMaxBytes = 24 * 1024 * 1024; // 24 MB HLS TS cache (desktop)
+  static const int defaultHlsPrefetchCount = 4; // 4 parallel look-ahead TS segments
   static const int defaultProbeReadBytes = 64 * 1024; // 64 KB initial probe + camouflage scan
+  static const Duration defaultBackoffCooldown = Duration(seconds: 3);
+  static const int defaultAimdRecoveryChunks = 4;
+  static const int defaultAimdRecoveryBytes = 2 * 1024 * 1024; // 2 MB min clean bytes per AIMD step
+  static const Duration defaultHedgeDelay = Duration(milliseconds: 2800);
+  static const double defaultHedgeMinBytesPerSecond = 180 * 1024.0; // 180 KB/s (VIP)
+  static const Duration defaultIdleChunkTimeout = Duration(seconds: 8);
+  static const Duration defaultMaxChunkWallTimeout = Duration(seconds: 60);
+
+  // Non-VIP high-concurrency small-chunk sprint tier (aligned with PG/TVBox):
+  // beats per-connection 100-200 KB/s throttling without tripping chunk timeouts.
+  static const int defaultNonVipFirstChunkSize = 256 * 1024; // 256 KB instant first frame (generic)
+  static const int defaultNonVipChunkSize = 512 * 1024; // 512 KB (~3.4s @ 150 KB/s, generic)
+  static const int defaultNonVipDesktopConcurrency = 24; // 24 parallel workers on generic per-conn throttled hosts
+  static const int defaultNonVipMobileConcurrency = 16; // 16 parallel workers on generic mobile hosts
+  // PG R0.java:2199-2207 Quark/UC non-VIP high-concurrency 64 KB micro-chunk
+  // engine: harvests CDN burst buckets (`limit_rate_after`) with ~0.4s chunk
+  // turnaround and 32/24 off-peak (16 evening peak 19:00-23:59) workers.
+  static const int defaultQuarkNonVipFirstChunkSize = 64 * 1024; // 65536 B
+  static const int defaultQuarkNonVipChunkSize = 64 * 1024; // 65536 B
+  static const int defaultQuarkNonVipDesktopConcurrency = 32; // 32 off-peak workers (PC)
+  static const int defaultQuarkNonVipMobileConcurrency = 24; // 24 off-peak workers (mobile)
+  static const int defaultQuarkNonVipPeakConcurrency = 16; // 16 evening-peak workers (19:00-23:59)
+  static const int defaultQuarkNonVipDesktopMaxBufferedChunks = 320; // 320 * 64 KB = 20 MB
+  static const int defaultQuarkNonVipMobileMaxBufferedChunks = 160; // 160 * 64 KB = 10 MB
+  static const int defaultNonVipMaxBufferedChunks = 56; // 56-chunk sliding window (generic)
+  static const Duration defaultNonVipHedgeDelay = Duration(milliseconds: 3000);
+  static const double defaultNonVipHedgeMinBytesPerSecond = 45 * 1024.0; // 45 KB/s
+  // Suppress HoL duplicate hedging when aggregate throughput across >=2 workers
+  // sits inside an account-level UID global bucket (< 750 KB/s) and head chunk
+  // is actively making progress, preventing duplicate requests from stealing
+  // bandwidth from the same throttled bucket.
+  static const double accountBucketHedgeSuppressBps = 750 * 1024.0;
+  static const double adaptiveSlowSingleConnThresholdBps = 500 * 1024.0; // <500 KB/s -> auto boost
 
   static const Set<String> _knownVideoExtensions = {
     'mkv',
@@ -134,15 +263,34 @@ class LocalStreamProxy {
     'dby1',
   };
 
+  final bool _isDesktop;
+  final DateTime Function() _clock;
+  final bool hasCustomFirstChunkSize;
+  final bool hasCustomChunkSize;
+  final bool hasCustomMaxConcurrency;
+  final bool hasCustomMaxBufferedChunks;
+  final bool hasCustomHedgeConfig;
   final int firstChunkSize;
   final int chunkSize;
   final int maxConcurrency;
   final int multiMirrorConcurrency;
+  final int nonVipConcurrency;
+  final int quarkNonVipConcurrency;
+  final int quarkNonVipPeakConcurrency;
   final int maxBufferedChunks;
   final int maxMemoryBytes;
+  final int hotCacheMaxBytes;
+  final int hlsCacheMaxBytes;
+  final int hlsPrefetchCount;
+  final Duration backoffCooldown;
+  final int aimdRecoveryChunks;
+  final int aimdRecoveryBytes;
+  final Duration hedgeDelay;
+  final double hedgeMinBytesPerSecond;
   final int maxRedirects;
   final int maxChunkRetries;
   final Duration connectTimeout;
+  final Duration idleChunkTimeout;
   final Duration chunkTimeout;
   final int probeReadBytes;
   final DohResolver dohResolver;
@@ -162,6 +310,67 @@ class LocalStreamProxy {
   int? get port => _server?.port;
   int get currentBufferedBytes => _currentBufferedBytes;
   int get peakBufferedBytes => _peakBufferedBytes;
+
+  /// Returns true when [url] belongs to Quark or UC Cloud Drive CDN/API hosts
+  /// where non-VIP original downloads enforce strict concurrency & UID caps.
+  static bool isQuarkOrUcHost(String url) {
+    final host = (Uri.tryParse(url.trim())?.host ?? '').toLowerCase();
+    if (host.isEmpty) return false;
+    return host == 'quark.cn' ||
+        host.endsWith('.quark.cn') ||
+        host == 'uc.cn' ||
+        host.endsWith('.uc.cn') ||
+        host == 'ucweb.com' ||
+        host.endsWith('.ucweb.com');
+  }
+
+  /// Returns true when local time [now] falls within PG's evening peak window
+  /// (`19:00–23:59`) where Quark/UC non-VIP concurrency scales down to 16.
+  static bool isEveningPeakHour(DateTime now) =>
+      now.hour >= 19 && now.hour <= 23;
+
+  /// Returns true when [url] or its `Referer` header identifies a Quark or UC
+  /// Cloud Drive original download stream.
+  static bool isQuarkOrUcStream(
+    String url, [
+    Map<String, String> headers = const {},
+  ]) {
+    if (isQuarkOrUcHost(url)) return true;
+    for (final entry in headers.entries) {
+      if (entry.key.toLowerCase() == 'referer' &&
+          isQuarkOrUcHost(entry.value)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Returns the PG-aligned Quark/UC non-VIP concurrency ceiling for [now]:
+  /// - Off-peak: `32` (desktop) / `24` (mobile) by default ([quarkNonVipConcurrency]).
+  /// - Evening peak (`19:00–23:59` local time): `16` ([quarkNonVipPeakConcurrency]).
+  int effectiveQuarkNonVipConcurrency({DateTime? now}) {
+    final current = now ?? _clock();
+    if (isEveningPeakHour(current)) {
+      return min(quarkNonVipConcurrency, quarkNonVipPeakConcurrency);
+    }
+    return quarkNonVipConcurrency;
+  }
+
+  /// Returns the non-VIP concurrency ceiling for [url]:
+  /// - Quark/UC streams: PG `32/24` off-peak, `16` during `19:00–23:59`.
+  /// - Other hosts: [nonVipConcurrency].
+  int effectiveNonVipConcurrencyFor(
+    String url, {
+    Map<String, String> headers = const {},
+    DateTime? now,
+  }) =>
+      isQuarkOrUcStream(url, headers)
+          ? effectiveQuarkNonVipConcurrency(now: now)
+          : nonVipConcurrency;
+
+  int get _defaultQuarkNonVipMaxBufferedChunks => _isDesktop
+      ? defaultQuarkNonVipDesktopMaxBufferedChunks
+      : defaultQuarkNonVipMobileMaxBufferedChunks;
 
   /// Returns true when [url] points to an HLS / DASH playlist (including
   /// Baidu Netdisk `/api/streaming?...&type=M3U8_*`) that should never be
@@ -212,6 +421,7 @@ class LocalStreamProxy {
     Uri baseUri, {
     required String token,
     required int port,
+    List<String>? outSegmentUrls,
   }) {
     final rawLines = content.replaceAll('\r\n', '\n').split('\n');
     final lines = _stripLeadingAdBlock(rawLines);
@@ -268,8 +478,11 @@ class LocalStreamProxy {
       }
 
       final absUrl = resolveTarget(line);
-      final route =
-          (nextLineIsSubPlaylist || isPlaylistUrl(absUrl)) ? '/hls.m3u8' : '/hls/seg';
+      final isSub = nextLineIsSubPlaylist || isPlaylistUrl(absUrl);
+      final route = isSub ? '/hls.m3u8' : '/hls/seg';
+      if (!isSub && outSegmentUrls != null) {
+        outSegmentUrls.add(absUrl);
+      }
       nextLineIsSubPlaylist = false;
       out.add(buildLocalUrl(route, absUrl));
     }
@@ -507,12 +720,16 @@ class LocalStreamProxy {
   /// configuration records (`dv_version_major == 1 && dv_version_minor == 0`)
   /// and returns the detected Dolby Vision profile (e.g. `5`, `7`, `8`).
   static int? detectDoviProfileFromBytes(Uint8List bytes) {
-    if (bytes.length < 16) return null;
+    final result = _scanDovi(bytes);
+    return result.profile ?? result.hint;
+  }
 
+  // A dvh1/dvhe sample entry is only a hint. A later dvcC/dvvC can identify P8.
+  static ({int? profile, int? hint}) _scanDovi(Uint8List bytes) {
     int? codecEntryFallback;
 
     // 1. Scan ISO BMFF `dvcC` / `dvvC` boxes and `dvh1` / `dvhe` sample entries.
-    final boxLimit = bytes.length - 12;
+    final boxLimit = bytes.length - 8;
     for (var i = 0; i <= boxLimit; i++) {
       final b4 = bytes[i + 4];
       final b5 = bytes[i + 5];
@@ -536,7 +753,7 @@ class LocalStreamProxy {
             bytes[payload + 1] == 0) {
           final profile = (bytes[payload + 2] >> 1) & 0x7F;
           if (profile >= 4 && profile <= 20) {
-            return profile;
+            return (profile: profile, hint: null);
           }
         }
       }
@@ -557,26 +774,21 @@ class LocalStreamProxy {
       }
 
       // 2. Matroska BlockAddIDExtraData (`0x41 0xED`) holding DOVIDecoderConfigurationRecord
-      if (bytes[i] == 0x41 && bytes[i + 1] == 0xED && i + 8 <= bytes.length) {
+      if (bytes[i] == 0x41 && bytes[i + 1] == 0xED) {
         final vint = bytes[i + 2];
-        if ((vint & 0x80) != 0) {
-          final len = vint & 0x7F;
-          final rec = i + 3;
-          if (len >= 5 &&
-              len <= 36 &&
-              rec + 4 <= bytes.length &&
-              bytes[rec] == 1 &&
-              bytes[rec + 1] == 0) {
-            final profile = (bytes[rec + 2] >> 1) & 0x7F;
-            if (profile >= 4 && profile <= 20) {
-              return profile;
-            }
+        if (vint >= 0x85 &&
+            vint <= 0xa4 &&
+            bytes[i + 3] == 1 &&
+            bytes[i + 4] == 0) {
+          final profile = bytes[i + 5] >> 1;
+          if (profile >= 4 && profile <= 20) {
+            return (profile: profile, hint: null);
           }
         }
       }
     }
 
-    return codecEntryFallback;
+    return (profile: null, hint: codecEntryFallback);
   }
 
   /// Identifies normalized container family (`'mp4'` or `'mkv'`) from the
@@ -646,12 +858,16 @@ class LocalStreamProxy {
   }
 
   Future<HttpServer> _startServer() async {
+    final maxNeededConn = max(
+      max(maxConcurrency, multiMirrorConcurrency),
+      max(nonVipConcurrency, quarkNonVipConcurrency),
+    );
     final client = HttpClient()
       ..autoUncompress = false
-      ..maxConnectionsPerHost =
-          max(max(maxConcurrency, multiMirrorConcurrency) * 2, 32)
+      ..maxConnectionsPerHost = max(maxNeededConn * 2, 64)
       ..connectionTimeout = connectTimeout
-      ..idleTimeout = const Duration(seconds: 15);
+      ..idleTimeout = const Duration(seconds: 30);
+    dohResolver.configureDirectHttpClient(client, directAll: true);
     _client = client;
 
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -672,16 +888,25 @@ class LocalStreamProxy {
     Map<String, String> headers,
   ) =>
       headers.isNotEmpty ||
-      upstreamUrl.toLowerCase().contains('/api/streaming');
+      upstreamUrl.toLowerCase().contains('/api/streaming') ||
+      DohResolver.isDomesticCloudDriveHost(
+        Uri.tryParse(upstreamUrl)?.host ?? '',
+      );
 
   /// Registers an upstream direct media URL (plus optional [mirrorUrls] CDN
   /// alternates for multi-mirror striped concurrency) or HLS playlist and its
   /// required HTTP headers.
+  ///
+  /// When [isVip] is `false`, activates the non-VIP high-concurrency small-chunk
+  /// sprint tier (`256 KB` first chunk + `512 KB` pieces + `24`/`16` parallel
+  /// workers + `45 KB/s` stall-only hedge threshold) to overcome per-connection
+  /// `100–200 KB/s` free-tier throttling.
   Future<Uri> registerStream({
     required String upstreamUrl,
     required Map<String, String> headers,
     String? fileName,
     List<String> mirrorUrls = const [],
+    bool? isVip,
   }) async {
     final server = await ensureStarted();
     final token = _generateToken();
@@ -701,16 +926,76 @@ class LocalStreamProxy {
     final isBaiduPcs = lowerPrimary.contains('baidupcs.com') ||
         lowerPrimary.contains('pcs.baidu.com');
     final isMultiMirror = uniqueMirrors.length > 1;
-    final targetCap = (isMultiMirror || isBaiduPcs)
+    final startNonVipBoost = isVip == false && !isPlaylistUrl(upstreamUrl);
+    final isQuarkOrUc = isQuarkOrUcStream(upstreamUrl, headers);
+
+    // Strip redundant `Origin` header on Quark/UC CDN requests to stay aligned
+    // with PG / OpenList clean headers (`User-Agent` + `Referer` + `Cookie`).
+    final effectiveHeaders = isQuarkOrUc
+        ? <String, String>{
+            for (final e in headers.entries)
+              if (e.key.toLowerCase() != 'origin') e.key: e.value,
+          }
+        : headers;
+
+    final baseCap = (isMultiMirror || isBaiduPcs)
         ? max(maxConcurrency, multiMirrorConcurrency)
         : maxConcurrency;
+    final quarkNonVipCap = effectiveQuarkNonVipConcurrency();
+    final nonVipSafeCap = isQuarkOrUc
+        ? (isMultiMirror ? max(baseCap, quarkNonVipCap) : quarkNonVipCap)
+        : max(baseCap, nonVipConcurrency);
+    final targetCap = startNonVipBoost ? nonVipSafeCap : baseCap;
+
+    final nonVipFirstChunk = isQuarkOrUc
+        ? defaultQuarkNonVipFirstChunkSize
+        : defaultNonVipFirstChunkSize;
+    final nonVipPieceChunk = isQuarkOrUc
+        ? defaultQuarkNonVipChunkSize
+        : defaultNonVipChunkSize;
+    final nonVipWindowChunks = isQuarkOrUc
+        ? max(maxBufferedChunks, _defaultQuarkNonVipMaxBufferedChunks)
+        : max(maxBufferedChunks, defaultNonVipMaxBufferedChunks);
+
+    final streamFirstChunk = (startNonVipBoost && !hasCustomFirstChunkSize)
+        ? nonVipFirstChunk
+        : firstChunkSize;
+    final streamChunkSize = (startNonVipBoost && !hasCustomChunkSize)
+        ? nonVipPieceChunk
+        : chunkSize;
+    final streamWindowChunks = (startNonVipBoost && !hasCustomMaxBufferedChunks)
+        ? nonVipWindowChunks
+        : maxBufferedChunks;
+    final streamHedgeDelay = (startNonVipBoost && !hasCustomHedgeConfig)
+        ? defaultNonVipHedgeDelay
+        : hedgeDelay;
+    final streamHedgeMinBps = (startNonVipBoost && !hasCustomHedgeConfig)
+        ? defaultNonVipHedgeMinBytesPerSecond
+        : hedgeMinBytesPerSecond;
 
     _streams[token] = _RegisteredStream(
       token: token,
       upstreamUrl: upstreamUrl,
       mirrorUrls: uniqueMirrors,
-      initialHeaders: headers,
+      initialHeaders: effectiveHeaders,
       streamConcurrencyCap: targetCap,
+      nonVipTargetConcurrency: nonVipSafeCap,
+      nonVipFirstChunkSize: nonVipFirstChunk,
+      nonVipChunkSize: nonVipPieceChunk,
+      nonVipMaxBufferedChunks: nonVipWindowChunks,
+      isVipAccount: isVip,
+      isNonVipBoost: startNonVipBoost,
+      effectiveFirstChunkSize: streamFirstChunk,
+      effectiveChunkSize: streamChunkSize,
+      effectiveMaxBufferedChunks: streamWindowChunks,
+      effectiveHedgeDelay: streamHedgeDelay,
+      effectiveHedgeMinBps: streamHedgeMinBps,
+      hotCacheMaxBytes: hotCacheMaxBytes,
+      hlsCacheMaxBytes: hlsCacheMaxBytes,
+      backoffCooldown: backoffCooldown,
+      aimdRecoveryChunks: aimdRecoveryChunks,
+      aimdRecoveryBytes: aimdRecoveryBytes,
+      clock: _clock,
     );
     if (isPlaylistUrl(upstreamUrl) &&
         _requiresHlsRewrite(upstreamUrl, headers)) {
@@ -770,18 +1055,27 @@ class LocalStreamProxy {
     if (token == null || token.isEmpty) return ProxyStreamStats.empty;
     final entry = _streams[token];
     if (entry == null) return ProxyStreamStats.empty;
-    var activeWorkers = 0;
     var buffered = 0;
     for (final s in entry.sessions) {
-      activeWorkers += s.inFlightCount;
       buffered += s.cachedBytes;
     }
     return ProxyStreamStats(
       bytesPerSecond: entry.speedMeter.bytesPerSecond(),
-      activeWorkers: activeWorkers,
+      activeWorkers: entry.totalInFlight,
       bufferedBytes: buffered,
       totalBytes: entry.meta?.virtualContentLength ?? 0,
+      effectiveConcurrency: entry.effectiveConcurrency,
+      maxConcurrency: entry.streamConcurrencyCap,
+      chunkSize: entry.effectiveChunkSize,
+      maxBufferedChunks: entry.effectiveMaxBufferedChunks,
+      hotCacheBytes: entry.hotCacheBytes,
+      hotCacheHits: entry.hotCacheHits,
+      hlsCacheBytes: entry.hlsCacheBytes,
+      hlsCacheHits: entry.hlsCacheHits,
+      isNonVipBoost: entry.isNonVipBoost,
+      hedgeCount: entry.hedgeCount,
       strippedPrefixBytes: entry.meta?.headerOffset ?? 0,
+      doviScanBytes: entry.dovi.scanned,
       doviProfile: entry.doviProfile ?? entry.meta?.doviProfile,
       container: entry.container ?? entry.meta?.container,
     );
@@ -894,7 +1188,7 @@ class LocalStreamProxy {
           await response.close();
           return;
         }
-        await _servePassthrough(request, entry, targetUrlOverride: segUrl);
+        await _serveHlsSegment(request, entry, segUrl);
         return;
       }
 
@@ -928,7 +1222,16 @@ class LocalStreamProxy {
         return;
       }
 
-      final meta = await _probeUpstream(entry);
+      final _UpstreamMeta meta;
+      try {
+        meta = await _probeUpstream(entry);
+      } on Exception {
+        response.statusCode = entry.disposed
+            ? HttpStatus.serviceUnavailable
+            : HttpStatus.badGateway;
+        await response.close();
+        return;
+      }
       if (entry.disposed) {
         response.statusCode = HttpStatus.serviceUnavailable;
         await response.close();
@@ -1074,7 +1377,22 @@ class LocalStreamProxy {
             final contentRange =
                 res.headers.value(HttpHeaders.contentRangeHeader);
             final total = _parseContentRangeTotal(contentRange);
-            final sampleBytes = await _readUpTo(res, probeReadBytes);
+            final Uint8List sampleBytes;
+            try {
+              if (total != null && _parseContentRangeStart(contentRange) != 0) {
+                throw const HttpException('Probe did not start at byte zero');
+              }
+              sampleBytes =
+                  await _readUpTo(res, probeReadBytes, cancelToken: cancelToken);
+              if (sampleBytes.isEmpty) {
+                throw const HttpException('Empty probe response');
+              }
+            } catch (_) {
+              _abortSilently(opened.request, res);
+              rethrow;
+            } finally {
+              activeReqs.remove(opened.request);
+            }
 
             if (total != null && total > 0) {
               if (opened.finalUri.toString() != entry.upstreamUrl) {
@@ -1094,12 +1412,9 @@ class LocalStreamProxy {
                       ? 'application/octet-stream'
                       : rawCt);
 
-              String? container;
-              if (sampleBytes.length > safeOffset) {
-                final netView = Uint8List.sublistView(sampleBytes, safeOffset);
-                entry.headCache = Uint8List.fromList(netView);
-                container = detectContainerFromNetBytes(netView);
-              }
+              final netView = Uint8List.sublistView(sampleBytes, safeOffset);
+              entry.headCache = netView;
+              final container = detectContainerFromNetBytes(netView);
               if (container == 'mp4') {
                 effectiveCt = 'video/mp4';
               } else if (container == 'mkv' &&
@@ -1110,10 +1425,9 @@ class LocalStreamProxy {
                 entry.container ??= container;
               }
 
-              final detectedDovi = detectDoviProfileFromBytes(sampleBytes);
-              if (detectedDovi != null) {
-                entry.doviProfile ??= detectedDovi;
-              }
+              entry.dovi.inspect(0, netView, total - safeOffset, container);
+              final detectedDovi = entry.dovi.profile;
+              entry.doviProfile ??= detectedDovi;
 
               return _UpstreamMeta(
                 supportsRange: true,
@@ -1225,6 +1539,7 @@ class LocalStreamProxy {
       try {
         res = await req.close().timeout(chunkTimeout);
       } catch (e) {
+        req.abort();
         activeRequests.remove(req);
         rethrow;
       }
@@ -1347,14 +1662,19 @@ class LocalStreamProxy {
         return;
       }
 
+      final parsedSegUrls = <String>[];
       final outputText = entry.needsHlsRewrite
           ? rewriteM3u8Playlist(
               body,
               opened.finalUri,
               token: entry.token,
               port: server.port,
+              outSegmentUrls: parsedSegUrls,
             )
           : body;
+      if (parsedSegUrls.isNotEmpty) {
+        entry.updateHlsSegments(parsedSegUrls);
+      }
       final outBytes = utf8.encode(outputText);
       response.statusCode = HttpStatus.ok;
       response.headers.set(
@@ -1378,6 +1698,216 @@ class LocalStreamProxy {
     } finally {
       entry.passthroughCancels.remove(cancelAll);
       cancelAll();
+    }
+  }
+
+  /// Serves an HLS TS/fMP4 segment with memory LRU caching and 4-way
+  /// asynchronous look-ahead prefetching (`N+1..N+4`) so cloud-transcoded
+  /// streams (Quark/UC `v2/play` and Baidu `M3U8_AUTO_1080`) stay stutter-free.
+  Future<void> _serveHlsSegment(
+    HttpRequest request,
+    _RegisteredStream entry,
+    String segUrl,
+  ) async {
+    final rangeHeader = request.headers.value(HttpHeaders.rangeHeader);
+    final isPlainGet = request.method.toUpperCase() == 'GET' &&
+        (rangeHeader == null || rangeHeader.trim().isEmpty);
+
+    // Proactively prefetch the next `hlsPrefetchCount` (default 4) TS segments
+    // in parallel immediately whenever the player touches segment N.
+    if (hlsPrefetchCount > 0 && entry.hlsCacheMaxBytes > 0) {
+      _scheduleHlsLookahead(entry, segUrl);
+    }
+
+    if (!isPlainGet || entry.hlsCacheMaxBytes <= 0) {
+      await _servePassthrough(request, entry, targetUrlOverride: segUrl);
+      return;
+    }
+
+    final response = request.response;
+    final cached = entry.getCachedHlsSegment(segUrl);
+    if (cached != null) {
+      response.statusCode = HttpStatus.ok;
+      response.headers.set(HttpHeaders.contentTypeHeader, cached.contentType);
+      response.headers.set(
+        HttpHeaders.contentLengthHeader,
+        cached.bytes.length.toString(),
+      );
+      response.add(cached.bytes);
+      await response.flush();
+      await response.close();
+      return;
+    }
+
+    final inflight = entry.hlsInFlight[segUrl];
+    if (inflight != null) {
+      try {
+        final fetched = await inflight;
+        if (fetched != null && !entry.disposed) {
+          entry.hlsCacheHits++;
+          response.statusCode = HttpStatus.ok;
+          response.headers.set(HttpHeaders.contentTypeHeader, fetched.contentType);
+          response.headers.set(
+            HttpHeaders.contentLengthHeader,
+            fetched.bytes.length.toString(),
+          );
+          response.add(fetched.bytes);
+          await response.flush();
+          await response.close();
+          return;
+        }
+      } catch (_) {
+        // Fall through to direct passthrough.
+      }
+    }
+
+    await _servePassthrough(request, entry, targetUrlOverride: segUrl);
+  }
+
+  void _scheduleHlsLookahead(_RegisteredStream entry, String currentSegUrl) {
+    if (entry.disposed || hlsPrefetchCount <= 0 || entry.hlsCacheMaxBytes <= 0) {
+      return;
+    }
+    final idx = entry.hlsSegmentIndex[currentSegUrl];
+    if (idx == null) return;
+    final maxIdx = min(entry.hlsSegmentUrls.length - 1, idx + hlsPrefetchCount);
+    for (var nextIdx = idx + 1; nextIdx <= maxIdx; nextIdx++) {
+      final nextUrl = entry.hlsSegmentUrls[nextIdx];
+      if (entry.hasCachedHlsSegment(nextUrl) ||
+          entry.hlsInFlight.containsKey(nextUrl)) {
+        continue;
+      }
+      if (entry.hlsInFlight.length >= max(hlsPrefetchCount, 4)) break;
+      final fut = _prefetchHlsSegment(entry, nextUrl);
+      entry.hlsInFlight[nextUrl] = fut;
+      unawaited(
+        fut.whenComplete(() {
+          if (identical(entry.hlsInFlight[nextUrl], fut)) {
+            entry.hlsInFlight.remove(nextUrl);
+          }
+        }),
+      );
+    }
+  }
+
+  Future<_CachedHlsSegment?> _prefetchHlsSegment(
+    _RegisteredStream entry,
+    String segUrl,
+  ) async {
+    if (entry.disposed) return null;
+    final cancelToken = _CancellationToken();
+    final activeReqs = <HttpClientRequest>{};
+    Completer<void>? activeDone;
+    void cancelAll() {
+      if (cancelToken.isCancelled) return;
+      cancelToken.cancel();
+      final pendingDone = activeDone;
+      if (pendingDone != null && !pendingDone.isCompleted) {
+        pendingDone.completeError(const _CancelledException());
+      }
+      for (final req in activeReqs.toList()) {
+        try {
+          req.abort();
+        } catch (_) {}
+      }
+      activeReqs.clear();
+    }
+
+    entry.passthroughCancels.add(cancelAll);
+    entry.totalInFlight++;
+    StreamSubscription<List<int>>? sub;
+    Timer? idleTimer;
+    try {
+      final opened = await _openUpstreamWithRedirects(
+        entry,
+        targetUrlOverride: segUrl,
+        extraHeaders: const {},
+        cancelToken: cancelToken,
+        activeRequests: activeReqs,
+      );
+      final res = opened.response;
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        _abortSilently(opened.request, res);
+        return null;
+      }
+      final maxSegBytes = min(8 * 1024 * 1024, entry.hlsCacheMaxBytes);
+      if (res.contentLength > maxSegBytes) {
+        _abortSilently(opened.request, res);
+        return null;
+      }
+
+      final ct = res.headers.value(HttpHeaders.contentTypeHeader)?.trim();
+      final builder = BytesBuilder(copy: false);
+      var streamEndedNormally = false;
+      final done = Completer<void>();
+      activeDone = done;
+      if (cancelToken.isCancelled || entry.disposed) {
+        _abortSilently(opened.request, res);
+        return null;
+      }
+
+      void resetIdle() {
+        idleTimer?.cancel();
+        idleTimer = Timer(idleChunkTimeout, () {
+          if (!done.isCompleted) {
+            done.completeError(
+              TimeoutException('HLS segment idle stall > ${idleChunkTimeout.inSeconds}s'),
+            );
+          }
+        });
+      }
+
+      resetIdle();
+      sub = res.listen(
+        (piece) {
+          if (cancelToken.isCancelled || entry.disposed) {
+            if (!done.isCompleted) done.completeError(const _CancelledException());
+            return;
+          }
+          if (piece.isEmpty) return;
+          resetIdle();
+          entry.speedMeter.record(piece.length);
+          if (builder.length + piece.length > maxSegBytes) {
+            if (!done.isCompleted) done.completeError(const _CancelledException());
+            return;
+          }
+          builder.add(piece);
+        },
+        onDone: () {
+          streamEndedNormally = true;
+          if (!done.isCompleted) done.complete();
+        },
+        onError: (Object err) {
+          if (!done.isCompleted) done.completeError(err);
+        },
+        cancelOnError: true,
+      );
+
+      await done.future.timeout(chunkTimeout);
+      idleTimer?.cancel();
+      if (!streamEndedNormally) {
+        await sub.cancel();
+      }
+      if (cancelToken.isCancelled || entry.disposed) return null;
+      final bytes = builder.takeBytes();
+      if (bytes.isEmpty) return null;
+      final seg = _CachedHlsSegment(
+        bytes: bytes,
+        contentType: (ct != null && ct.isNotEmpty) ? ct : 'video/mp2t',
+      );
+      entry.putCachedHlsSegment(segUrl, seg);
+      return seg;
+    } catch (_) {
+      idleTimer?.cancel();
+      if (sub != null) {
+        unawaited(sub.cancel());
+      }
+      return null;
+    } finally {
+      idleTimer?.cancel();
+      entry.passthroughCancels.remove(cancelAll);
+      cancelAll();
+      if (entry.totalInFlight > 0) entry.totalInFlight--;
     }
   }
 
@@ -1531,9 +2061,49 @@ class LocalStreamProxy {
       return;
     }
 
+    // Fast path 2: serve exact/sub-range hits directly from cross-session shared
+    // hot block cache in <1ms (critical for macOS AVPlayer short Range fetches &
+    // mpv small seeks) and trigger asynchronous look-ahead prefetching.
+    final upstreamReqStart = reqStart + meta.headerOffset;
+    final upstreamReqEnd = reqEnd + meta.headerOffset;
+    final hotHit = entry.tryReadHotRange(upstreamReqStart, upstreamReqEnd);
+    if (hotHit != null) {
+      response.statusCode = isPartial ? HttpStatus.partialContent : HttpStatus.ok;
+      response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+      response.headers.set(HttpHeaders.contentTypeHeader, meta.contentType);
+      response.headers.set(
+        HttpHeaders.contentLengthHeader,
+        requestedBytes.toString(),
+      );
+      if (isPartial) {
+        response.headers.set(
+          HttpHeaders.contentRangeHeader,
+          'bytes $reqStart-$reqEnd/$virtualTotal',
+        );
+      }
+      response.add(hotHit);
+      await response.flush();
+      await response.close();
+      if (isPartial &&
+          !rawRange!.trim().endsWith('-') &&
+          reqEnd + 1 < virtualTotal &&
+          requestedBytes >= 64 * 1024) {
+        _scheduleHotLookahead(
+          entry,
+          nextUpstreamStart: upstreamReqEnd + 1,
+          upstreamTotal: meta.upstreamContentLength ?? (virtualTotal + meta.headerOffset),
+        );
+      }
+      return;
+    }
+
+    // Keep bounded-Range classification (and hot lookahead prefetching for
+    // AVPlayer 512 KB–2 MB slices) anchored to the proxy's base `chunkSize * 2`
+    // so non-VIP 64 KB micro-chunks never shrink the threshold to 128 KB.
+    final boundedRangeCeiling = max(entry.effectiveChunkSize * 2, chunkSize * 2);
     final isOpenEndedStream = rawRange == null ||
         rawRange.trim().endsWith('-') ||
-        requestedBytes > chunkSize * 2;
+        requestedBytes > boundedRangeCeiling;
 
     // Allow up to 2 simultaneous open-ended sessions so concurrent header (0-)
     // + EOF moov/Cues probes never cancel each other; only evict stale excess
@@ -1543,7 +2113,7 @@ class LocalStreamProxy {
           entry.sessions.where((s) => s.isOpenEndedStream && !s.isCancelled).toList();
       while (openEnded.length >= 2) {
         final oldest = openEnded.removeAt(0);
-        oldest.cancel();
+        oldest.cancel(_RangeEnd.supersededBySeek);
       }
     }
 
@@ -1561,11 +2131,13 @@ class LocalStreamProxy {
     unawaited(response.done.catchError((_) {}).whenComplete(session.cancel));
 
     var headersCommitted = false;
+    var sent = false;
     try {
       // Wait for chunk 0 to succeed and pass validation BEFORE committing
       // HTTP 200/206 headers, so upstream failures never send a 0-byte 200 OK.
       await session.ensureFirstChunkReady();
       if (session.isCancelled) {
+        response.statusCode = HttpStatus.serviceUnavailable;
         return;
       }
 
@@ -1585,27 +2157,162 @@ class LocalStreamProxy {
       headersCommitted = true;
 
       await session.pipeTo(response);
-      if (!session.isCancelled) {
-        await response.close();
-      }
+      sent = !session.isCancelled;
     } catch (err) {
-      session.cancel();
       if (!headersCommitted) {
-        try {
-          response.statusCode = (err is _NonRetryableUpstreamException)
-              ? err.statusCode
-              : HttpStatus.badGateway;
-          await response.close();
-        } catch (_) {}
-      } else {
-        try {
-          await response.close();
-        } catch (_) {}
+        response.statusCode = (err is _NonRetryableUpstreamException)
+            ? err.statusCode
+            : HttpStatus.badGateway;
       }
     } finally {
       session.cancel();
       entry.sessions.remove(session);
       _recomputeMemoryStats();
+      entry.notifySessionsToPump();
+      try {
+        await response.close();
+      } on IOException {
+        // A truncated committed response or a disconnected player.
+        sent = false;
+      }
+      // For sequential short Range consumers (e.g. Apple AVPlayer fetching 512KB–2MB
+      // slices), proactively warm the next 2 chunks into the shared hot cache so
+      // subsequent short Range requests hit memory in <1ms.
+      if (sent &&
+          !entry.disposed &&
+          !isOpenEndedStream &&
+          requestedBytes >= 64 * 1024 &&
+          reqEnd + 1 < virtualTotal) {
+        _scheduleHotLookahead(
+          entry,
+          nextUpstreamStart: reqEnd + 1 + meta.headerOffset,
+          upstreamTotal: meta.upstreamContentLength ??
+              (virtualTotal + meta.headerOffset),
+        );
+      }
+    }
+  }
+
+  void _scheduleHotLookahead(
+    _RegisteredStream entry, {
+    required int nextUpstreamStart,
+    required int upstreamTotal,
+  }) {
+    if (entry.disposed || entry.hotCacheMaxBytes <= 0 || hotCacheMaxBytes <= 0) {
+      return;
+    }
+    final firstMissing =
+        entry.firstUncoveredOffset(nextUpstreamStart, upstreamTotal - 1);
+    if (firstMissing == null || firstMissing >= upstreamTotal) return;
+    final prefetchPieceSize = entry.isNonVipBoost
+        ? entry.effectiveChunkSize
+        : min(chunkSize, max(256 * 1024, entry.hotCacheMaxBytes ~/ 4));
+    final maxLookaheadPieces = entry.isNonVipBoost
+        ? max(2, min(8, (512 * 1024) ~/ max(1, prefetchPieceSize)))
+        : 2;
+    var cursor = firstMissing;
+    for (var i = 0; i < maxLookaheadPieces; i++) {
+      final uncovered = entry.firstUncoveredOffset(cursor, upstreamTotal - 1);
+      if (uncovered == null || uncovered >= upstreamTotal) break;
+      final end = min(uncovered + prefetchPieceSize - 1, upstreamTotal - 1);
+      cursor = end + 1;
+      if (entry.prefetchStarts.contains(uncovered)) continue;
+      if (entry.totalInFlight >= entry.effectiveConcurrency) break;
+      entry.prefetchStarts.add(uncovered);
+      entry.totalInFlight++;
+      unawaited(_runHotPrefetchPiece(entry, uncovered, end));
+    }
+  }
+
+  Future<void> _runHotPrefetchPiece(
+    _RegisteredStream entry,
+    int upstreamStart,
+    int upstreamEnd,
+  ) async {
+    final cancelToken = _CancellationToken();
+    final activeReqs = <HttpClientRequest>{};
+    void cancelPrefetch() {
+      if (cancelToken.isCancelled) return;
+      cancelToken.cancel();
+      for (final req in activeReqs.toList()) {
+        try {
+          req.abort();
+        } catch (_) {}
+      }
+      activeReqs.clear();
+    }
+
+    entry.passthroughCancels.add(cancelPrefetch);
+    final lease = entry.acquireMirrorForAttempt();
+    final mirror = lease.mirror;
+    final expectedLen = upstreamEnd - upstreamStart + 1;
+    StreamSubscription<List<int>>? sub;
+    try {
+      final targetOverride = mirror.resolvedUrl?.toString() ?? mirror.url;
+      final opened = await _openUpstreamWithRedirects(
+        entry,
+        extraHeaders: {'Range': 'bytes=$upstreamStart-$upstreamEnd'},
+        cancelToken: cancelToken,
+        activeRequests: activeReqs,
+        preferResolvedUrl: entry.resolvedUrl != null,
+        targetUrlOverride: targetOverride,
+      );
+      final res = opened.response;
+      if (res.statusCode != HttpStatus.partialContent) {
+        _abortSilently(opened.request, res);
+        return;
+      }
+      final exactContentLength = res.contentLength <= expectedLen;
+      final buffer = Uint8List(expectedLen);
+      var offset = 0;
+      var streamEndedNormally = false;
+      final done = Completer<void>();
+
+      sub = res.listen(
+        (piece) {
+          if (cancelToken.isCancelled || entry.disposed) {
+            if (!done.isCompleted) done.completeError(const _CancelledException());
+            return;
+          }
+          if (piece.isEmpty) return;
+          entry.speedMeter.record(piece.length);
+          final remaining = expectedLen - offset;
+          if (remaining > 0) {
+            final toCopy = piece.length <= remaining ? piece.length : remaining;
+            buffer.setRange(offset, offset + toCopy, piece, 0);
+            offset += toCopy;
+          }
+          if (!exactContentLength && offset >= expectedLen && !done.isCompleted) {
+            done.complete();
+          }
+        },
+        onDone: () {
+          streamEndedNormally = true;
+          if (!done.isCompleted) done.complete();
+        },
+        onError: (Object err) {
+          if (!done.isCompleted) done.completeError(err);
+        },
+        cancelOnError: true,
+      );
+      await done.future.timeout(chunkTimeout);
+      if (!streamEndedNormally) {
+        await sub.cancel();
+      }
+      if (!cancelToken.isCancelled && !entry.disposed && offset == expectedLen) {
+        entry.putHotBlock(upstreamStart, buffer);
+        entry.recordChunkSuccess(buffer.length);
+      }
+    } catch (_) {
+      if (sub != null) {
+        unawaited(sub.cancel());
+      }
+    } finally {
+      entry.releaseMirror(mirror);
+      entry.prefetchStarts.remove(upstreamStart);
+      entry.passthroughCancels.remove(cancelPrefetch);
+      if (entry.totalInFlight > 0) entry.totalInFlight--;
+      entry.notifySessionsToPump();
     }
   }
 
@@ -1669,31 +2376,45 @@ class LocalStreamProxy {
     return (start: start, end: min(rawEnd, total - 1));
   }
 
-  static Future<Uint8List> _readUpTo(
+  Future<Uint8List> _readUpTo(
     HttpClientResponse res,
-    int maxBytes,
-  ) async {
+    int maxBytes, {
+    _CancellationToken? cancelToken,
+  }) async {
     final builder = BytesBuilder(copy: false);
+    // A chunked 206 has no Content-Length. Let it reach EOF too.
+    final exactContentLength = res.contentLength <= maxBytes &&
+        (res.contentLength >= 0 || res.statusCode == HttpStatus.partialContent);
+    var streamEndedNormally = false;
     final done = Completer<void>();
     late StreamSubscription<List<int>> sub;
-    sub = res.listen(
+    void cancelled() {
+      if (!done.isCompleted) done.completeError(const _CancelledException());
+    }
+
+    cancelToken?.addListener(cancelled);
+    sub = res.timeout(idleChunkTimeout).listen(
       (chunk) {
         if (chunk.isEmpty) return;
         final remaining = maxBytes - builder.length;
-        if (remaining <= 0) {
-          if (!done.isCompleted) done.complete();
-          return;
+        if (remaining > 0) {
+          if (chunk.length <= remaining) {
+            builder.add(chunk);
+          } else {
+            builder.add(chunk.sublist(0, remaining));
+          }
         }
-        if (chunk.length <= remaining) {
-          builder.add(chunk);
-        } else {
-          builder.add(chunk.sublist(0, remaining));
-        }
-        if (builder.length >= maxBytes && !done.isCompleted) {
+        // Only complete early (and cancel the socket) when upstream is sending
+        // more bytes than requested; for exact 206 Range responses wait for
+        // natural onDone so Dart HttpClient returns the socket to Keep-Alive!
+        if (!exactContentLength &&
+            builder.length >= maxBytes &&
+            !done.isCompleted) {
           done.complete();
         }
       },
       onDone: () {
+        streamEndedNormally = true;
         if (!done.isCompleted) done.complete();
       },
       onError: (Object err) {
@@ -1702,9 +2423,12 @@ class LocalStreamProxy {
       cancelOnError: true,
     );
     try {
-      await done.future;
+      await done.future.timeout(chunkTimeout);
     } finally {
-      await sub.cancel();
+      cancelToken?.removeListener(cancelled);
+      if (!streamEndedNormally) {
+        await sub.cancel();
+      }
     }
     return builder.takeBytes();
   }
@@ -1805,10 +2529,31 @@ class _OpenedUpstream {
 
 class _CancellationToken {
   bool _cancelled = false;
+  final List<void Function()> _listeners = [];
   bool get isCancelled => _cancelled;
 
+  void addListener(void Function() listener) {
+    if (_cancelled) {
+      listener();
+      return;
+    }
+    _listeners.add(listener);
+  }
+
+  void removeListener(void Function() listener) {
+    _listeners.remove(listener);
+  }
+
   void cancel() {
+    if (_cancelled) return;
     _cancelled = true;
+    final snapshot = List<void Function()>.from(_listeners);
+    _listeners.clear();
+    for (final fn in snapshot) {
+      try {
+        fn();
+      } catch (_) {}
+    }
   }
 }
 
@@ -1890,6 +2635,152 @@ class _MirrorState {
   }
 }
 
+class _HotBlock {
+  _HotBlock({
+    required this.start,
+    required this.bytes,
+    required this.accessSeq,
+  }) : end = start + bytes.length - 1;
+
+  final int start;
+  final int end;
+  final Uint8List bytes;
+  int accessSeq;
+}
+
+class _CachedHlsSegment {
+  const _CachedHlsSegment({
+    required this.bytes,
+    required this.contentType,
+  });
+
+  final Uint8List bytes;
+  final String contentType;
+}
+
+// Inspect metadata windows, not every video frame. Adjacent ranges may
+// arrive in either order, so retain just the unmatched record edges.
+class _DoviProbe {
+  int? _confirmed, _hint;
+  int? get profile => _confirmed ?? _hint;
+  int scanned = 0;
+  int _head = 0;
+  int? _payloadStart, _payloadEnd;
+  int _nextBox = 0;
+  int? _moovStart, _moovEnd;
+  final _left = <int, Uint8List>{}, _right = <int, Uint8List>{};
+
+  void _scan(Uint8List data) {
+    scanned += data.length;
+    final result = LocalStreamProxy._scanDovi(data);
+    _confirmed = result.profile;
+    _hint ??= result.hint;
+  }
+
+  void inspect(int start, Uint8List data, int total, String? container) {
+    if (_confirmed != null || data.isEmpty) return;
+    final end = start + data.length;
+    if (end <= _head) return;
+    if (start < _head) {
+      data = Uint8List.sublistView(data, _head - start);
+      start = _head;
+    }
+    if (start == 0) _head = end;
+    // ISO BMFF top-level sizes identify the end of mdat, even for a
+    // trailing moov far larger than the normal tail window.
+    if (container == 'mp4' && _nextBox >= start && _nextBox < end) {
+      final view = ByteData.sublistView(data);
+      while (_nextBox + 8 <= end) {
+        final i = _nextBox - start;
+        var size = view.getUint32(i);
+        final type = view.getUint32(i + 4);
+        if (size == 1 && i + 16 <= data.length) size = view.getUint64(i + 8);
+        if (size == 0) size = total - _nextBox;
+        if (size < 8 || size > total - _nextBox) break;
+        if (type == 0x6d646174) {
+          // mdat
+          _payloadStart = _nextBox;
+          _payloadEnd = _nextBox + size;
+        } else if (type == 0x6d6f6f76) {
+          // moov
+          _moovStart = _nextBox;
+          _moovEnd = _nextBox + size;
+        }
+        _nextBox += size;
+      }
+    }
+    if (container == 'mkv' &&
+        _payloadStart == null &&
+        start < 2 * 1024 * 1024) {
+      // Tracks precede the first Matroska Cluster (1F 43 B6 75).
+      final limit = min(data.length, 2 * 1024 * 1024 - start);
+      for (var i = 0; i + 4 <= limit; i++) {
+        if (data[i] == 0x1f &&
+            data[i + 1] == 0x43 &&
+            data[i + 2] == 0xb6 &&
+            data[i + 3] == 0x75) {
+          // SeekHead lists the Cluster ID as a four-byte SeekID (53 AB 84).
+          if (i >= 3 &&
+              data[i - 3] == 0x53 &&
+              data[i - 2] == 0xab &&
+              data[i - 1] == 0x84) {
+            continue;
+          }
+          _payloadStart = start + i;
+          _payloadEnd = total;
+          break;
+        }
+      }
+    }
+    final headLimit = container == 'mkv' ? 2 * 1024 * 1024 : 512 * 1024;
+    final tail = container == 'mkv' ? total : max(0, total - 512 * 1024);
+    var payloadStart = min(_payloadStart ?? headLimit, headLimit);
+    var payloadEnd = _payloadEnd ?? tail;
+    if (_moovStart != null) {
+      if (_moovStart! < (_payloadStart ?? total)) {
+        payloadStart = _moovEnd!;
+      } else {
+        payloadEnd = _moovStart!;
+      }
+    }
+    if (start >= payloadStart && end <= payloadEnd) return;
+    if (start < payloadStart) {
+      _window(
+          start,
+          Uint8List.sublistView(
+              data, 0, min(data.length, payloadStart - start)));
+    }
+    final from = max(start, max(payloadStart, payloadEnd));
+    if (from < end && _confirmed == null) {
+      _window(from, Uint8List.sublistView(data, from - start));
+    }
+  }
+
+  void _window(int start, Uint8List bytes) {
+    final end = start + bytes.length;
+    _scan(bytes);
+    if (_confirmed != null) return;
+    final prefix = _right.remove(start);
+    final suffix = _left.remove(end);
+    final count = min(15, bytes.length);
+    if (prefix != null) {
+      _scan(Uint8List.fromList([...prefix, ...bytes.take(count)]));
+    } else if (start != 0) {
+      _left[start] = bytes.sublist(0, count);
+    }
+    if (_confirmed != null) return;
+    if (suffix != null) {
+      _scan(
+          Uint8List.fromList([...bytes.skip(bytes.length - count), ...suffix]));
+    } else {
+      _right[end] = bytes.sublist(bytes.length - count);
+    }
+    // Bound sparse seeks independently of file length.
+    if (_left.length > 64) _left.remove(_left.keys.first);
+    if (_right.length > 64) _right.remove(_right.keys.first);
+  }
+}
+
 class _RegisteredStream {
   _RegisteredStream({
     required this.token,
@@ -1897,7 +2788,25 @@ class _RegisteredStream {
     required List<String> mirrorUrls,
     required Map<String, String> initialHeaders,
     required this.streamConcurrencyCap,
-  })  : mirrors = [
+    required this.nonVipTargetConcurrency,
+    required this.nonVipFirstChunkSize,
+    required this.nonVipChunkSize,
+    required this.nonVipMaxBufferedChunks,
+    required this.isVipAccount,
+    required this.isNonVipBoost,
+    required this.effectiveFirstChunkSize,
+    required this.effectiveChunkSize,
+    required this.effectiveMaxBufferedChunks,
+    required this.effectiveHedgeDelay,
+    required this.effectiveHedgeMinBps,
+    required this.hotCacheMaxBytes,
+    required this.hlsCacheMaxBytes,
+    required this.backoffCooldown,
+    required this.aimdRecoveryChunks,
+    required this.aimdRecoveryBytes,
+    DateTime Function()? clock,
+  })  : _clock = clock ?? DateTime.now,
+        mirrors = [
           for (final u in (mirrorUrls.isEmpty ? [upstreamUrl] : mirrorUrls))
             _MirrorState(u),
         ],
@@ -1914,14 +2823,51 @@ class _RegisteredStream {
   final String token;
   final String upstreamUrl;
   final List<_MirrorState> mirrors;
-  final int streamConcurrencyCap;
+  int streamConcurrencyCap;
+  final int nonVipTargetConcurrency;
+  final int nonVipFirstChunkSize;
+  final int nonVipChunkSize;
+  final int nonVipMaxBufferedChunks;
+  final bool? isVipAccount;
+  bool isNonVipBoost;
+  int effectiveFirstChunkSize;
+  int effectiveChunkSize;
+  int effectiveMaxBufferedChunks;
+  Duration effectiveHedgeDelay;
+  double effectiveHedgeMinBps;
+  final int hotCacheMaxBytes;
+  final int hlsCacheMaxBytes;
+  final Duration backoffCooldown;
+  final int aimdRecoveryChunks;
+  final int aimdRecoveryBytes;
+  final DateTime Function() _clock;
   final Map<String, String> _baseHeaders;
   final _RollingSpeedMeter speedMeter = _RollingSpeedMeter();
   final List<_RangeSession> sessions = [];
   final Set<void Function()> passthroughCancels = {};
+  final Set<int> prefetchStarts = {};
+  final List<_HotBlock> _hotBlocks = [];
+
+  // HLS segment order index + LRU cache for 4-way TS look-ahead prefetching
+  List<String> hlsSegmentUrls = const [];
+  final Map<String, int> hlsSegmentIndex = {};
+  final LinkedHashMap<String, _CachedHlsSegment> _hlsSegCache =
+      LinkedHashMap<String, _CachedHlsSegment>();
+  final Map<String, Future<_CachedHlsSegment?>> hlsInFlight = {};
 
   int _rrCursor = 0;
   int effectiveConcurrency;
+  int totalInFlight = 0;
+  int _lastBackoffMs = 0;
+  int _consecutiveCooldownBackoffs = 0;
+  int _consecutiveCleanChunks = 0;
+  int _consecutiveCleanBytes = 0;
+  int hotCacheBytes = 0;
+  int hotCacheHits = 0;
+  int hlsCacheBytes = 0;
+  int hlsCacheHits = 0;
+  int hedgeCount = 0;
+  int _hotAccessSeq = 0;
   int? doviProfile;
   String? container;
   String _cookie = '';
@@ -1935,6 +2881,81 @@ class _RegisteredStream {
       if (m.isHealthyAt(now)) healthy++;
     }
     return healthy > 0;
+  }
+
+  /// Dynamically upgrades an unknown-tier stream into the non-VIP high-concurrency
+  /// small-chunk sprint tier when chunk 0 measures a single-connection throttle
+  /// below `500 KB/s`, preventing 4 MB chunks from starving slow connections.
+  void activateNonVipBoost({
+    required bool allowChunkResize,
+    required bool allowConcurrencyBoost,
+    required bool allowWindowBoost,
+    required bool allowHedgeRelax,
+  }) {
+    if (isNonVipBoost || disposed) return;
+    isNonVipBoost = true;
+    if (allowChunkResize) {
+      effectiveFirstChunkSize =
+          min(effectiveFirstChunkSize, nonVipFirstChunkSize);
+      effectiveChunkSize = nonVipChunkSize;
+    }
+    if (allowConcurrencyBoost && nonVipTargetConcurrency != streamConcurrencyCap) {
+      streamConcurrencyCap = nonVipTargetConcurrency;
+      effectiveConcurrency = min(effectiveConcurrency, streamConcurrencyCap);
+      if (effectiveConcurrency < streamConcurrencyCap &&
+          _consecutiveCooldownBackoffs == 0) {
+        effectiveConcurrency = streamConcurrencyCap;
+      }
+    }
+    if (allowWindowBoost) {
+      effectiveMaxBufferedChunks = max(
+        effectiveMaxBufferedChunks,
+        nonVipMaxBufferedChunks,
+      );
+    }
+    if (allowHedgeRelax) {
+      effectiveHedgeDelay = LocalStreamProxy.defaultNonVipHedgeDelay;
+      effectiveHedgeMinBps = LocalStreamProxy.defaultNonVipHedgeMinBytesPerSecond;
+    }
+    notifySessionsToPump();
+  }
+
+  void updateHlsSegments(List<String> urls) {
+    if (urls.isEmpty) return;
+    hlsSegmentUrls = List<String>.unmodifiable(urls);
+    hlsSegmentIndex.clear();
+    for (var i = 0; i < urls.length; i++) {
+      hlsSegmentIndex[urls[i]] = i;
+    }
+  }
+
+  bool hasCachedHlsSegment(String url) => _hlsSegCache.containsKey(url);
+
+  _CachedHlsSegment? getCachedHlsSegment(String url) {
+    final existing = _hlsSegCache.remove(url);
+    if (existing == null) return null;
+    _hlsSegCache[url] = existing; // Refresh LRU recency.
+    hlsCacheHits++;
+    return existing;
+  }
+
+  void putCachedHlsSegment(String url, _CachedHlsSegment seg) {
+    if (disposed || hlsCacheMaxBytes <= 0 || seg.bytes.isEmpty) return;
+    if (seg.bytes.length > hlsCacheMaxBytes) return;
+    final old = _hlsSegCache.remove(url);
+    if (old != null) {
+      hlsCacheBytes -= old.bytes.length;
+    }
+    _hlsSegCache[url] = seg;
+    hlsCacheBytes += seg.bytes.length;
+    while (hlsCacheBytes > hlsCacheMaxBytes && _hlsSegCache.length > 1) {
+      final oldestKey = _hlsSegCache.keys.first;
+      final removed = _hlsSegCache.remove(oldestKey);
+      if (removed != null) {
+        hlsCacheBytes -= removed.bytes.length;
+      }
+    }
+    if (hlsCacheBytes < 0) hlsCacheBytes = 0;
   }
 
   ({_MirrorState mirror, int index}) acquireMirrorForAttempt({
@@ -1991,19 +3012,198 @@ class _RegisteredStream {
 
   bool get needsHlsRewrite =>
       _baseHeaders.isNotEmpty ||
-      upstreamUrl.toLowerCase().contains('/api/streaming');
+      upstreamUrl.toLowerCase().contains('/api/streaming') ||
+      DohResolver.isDomesticCloudDriveHost(
+        Uri.tryParse(upstreamUrl)?.host ?? '',
+      );
   Uri? resolvedUrl;
   Uint8List? headCache;
+  final dovi = _DoviProbe();
   _UpstreamMeta? meta;
   Future<_UpstreamMeta>? probeFuture;
   _CancellationToken? probeCancelToken;
   Set<HttpClientRequest>? probeRequests;
   bool disposed = false;
 
-  void backOffConcurrency() {
-    if (effectiveConcurrency > 1) {
-      effectiveConcurrency = max(1, effectiveConcurrency ~/ 2);
+  /// Rate-limited multiplicative decrease: always clears clean recovery
+  /// progress on every 429/403/503/502 signal (even inside an active cooldown
+  /// window), collapses simultaneous burst errors within [backoffCooldown]
+  /// (default 3s) into a single halving step, and keeps a 2-worker floor unless
+  /// multiple independent cooldown windows still fail.
+  void backOffConcurrency({int? nowMs}) {
+    final now = nowMs ?? _clock().millisecondsSinceEpoch;
+    _consecutiveCleanChunks = 0;
+    _consecutiveCleanBytes = 0;
+    if (_lastBackoffMs > 0 &&
+        (now - _lastBackoffMs) < backoffCooldown.inMilliseconds) {
+      return;
     }
+    _lastBackoffMs = now;
+    _consecutiveCooldownBackoffs++;
+
+    final floor = (streamConcurrencyCap >= 2 && _consecutiveCooldownBackoffs < 3)
+        ? 2
+        : 1;
+    if (effectiveConcurrency > floor) {
+      effectiveConcurrency = max(floor, effectiveConcurrency ~/ 2);
+    }
+  }
+
+  /// Additive increase recovery (AIMD): refuses to climb or decay backoff debt
+  /// during an active [backoffCooldown] window, and after cooldown expires
+  /// requires both [aimdRecoveryChunks] AND [aimdRecoveryBytes] (default 2 MB,
+  /// i.e. 32 × 64 KB micro-chunks) of clean delivery before stepping up +1.
+  void recordChunkSuccess(int bytes, {int? nowMs}) {
+    final now = nowMs ?? _clock().millisecondsSinceEpoch;
+    if (_lastBackoffMs > 0 &&
+        (now - _lastBackoffMs) < backoffCooldown.inMilliseconds) {
+      return;
+    }
+    if (effectiveConcurrency >= streamConcurrencyCap) {
+      _consecutiveCooldownBackoffs = 0;
+      _consecutiveCleanChunks = 0;
+      _consecutiveCleanBytes = 0;
+      return;
+    }
+    _consecutiveCleanChunks++;
+    _consecutiveCleanBytes += bytes;
+    final requiredChunks = max(
+      aimdRecoveryChunks,
+      effectiveChunkSize > 0
+          ? (aimdRecoveryBytes + effectiveChunkSize - 1) ~/ effectiveChunkSize
+          : aimdRecoveryChunks,
+    );
+    if (_consecutiveCleanChunks >= requiredChunks &&
+        _consecutiveCleanBytes >= aimdRecoveryBytes) {
+      _consecutiveCleanChunks = 0;
+      _consecutiveCleanBytes = 0;
+      effectiveConcurrency = min(streamConcurrencyCap, effectiveConcurrency + 1);
+      if (effectiveConcurrency >= 2 && _consecutiveCooldownBackoffs > 0) {
+        _consecutiveCooldownBackoffs--;
+      }
+      notifySessionsToPump();
+    }
+  }
+
+  void notifySessionsToPump() {
+    if (disposed || sessions.isEmpty) return;
+    for (final s in sessions.toList()) {
+      if (!s.isCancelled) {
+        s._pumpWorkers();
+      }
+    }
+  }
+
+  void putHotBlock(int upstreamStart, Uint8List bytes) {
+    if (disposed || bytes.isEmpty) return;
+    if (meta != null) {
+      dovi.inspect(upstreamStart - meta!.headerOffset, bytes,
+          meta!.virtualContentLength!, container);
+      doviProfile = dovi.profile;
+    }
+    if (hotCacheMaxBytes <= 0) return;
+    if (bytes.length > hotCacheMaxBytes) return;
+    final end = upstreamStart + bytes.length - 1;
+    // Remove identical or strictly contained older slices to avoid duplication.
+    for (var i = _hotBlocks.length - 1; i >= 0; i--) {
+      final b = _hotBlocks[i];
+      if (b.start >= upstreamStart && b.end <= end) {
+        hotCacheBytes -= b.bytes.length;
+        _hotBlocks.removeAt(i);
+      }
+    }
+    _hotBlocks.add(
+      _HotBlock(
+        start: upstreamStart,
+        bytes: bytes,
+        accessSeq: ++_hotAccessSeq,
+      ),
+    );
+    hotCacheBytes += bytes.length;
+    while (hotCacheBytes > hotCacheMaxBytes && _hotBlocks.length > 1) {
+      var oldestIdx = 0;
+      for (var i = 1; i < _hotBlocks.length; i++) {
+        if (_hotBlocks[i].accessSeq < _hotBlocks[oldestIdx].accessSeq) {
+          oldestIdx = i;
+        }
+      }
+      final removed = _hotBlocks.removeAt(oldestIdx);
+      hotCacheBytes -= removed.bytes.length;
+    }
+    if (hotCacheBytes < 0) hotCacheBytes = 0;
+  }
+
+  /// Advances [fromOffset] past any contiguous bytes already held in
+  /// [_hotBlocks], returning the first uncovered byte offset `<= maxOffset`
+  /// (or `null` if the entire tail up to [maxOffset] is already cached).
+  int? firstUncoveredOffset(int fromOffset, int maxOffset) {
+    if (fromOffset > maxOffset) return null;
+    if (_hotBlocks.isEmpty) return fromOffset;
+    var cursor = fromOffset;
+    while (cursor <= maxOffset) {
+      var advanced = false;
+      for (final b in _hotBlocks) {
+        if (b.start <= cursor && b.end >= cursor) {
+          cursor = b.end + 1;
+          advanced = true;
+          break;
+        }
+      }
+      if (!advanced) return cursor;
+    }
+    return null;
+  }
+
+  bool hasHotCoverage(int upstreamStart, int upstreamEnd) {
+    return firstUncoveredOffset(upstreamStart, upstreamEnd) == null;
+  }
+
+  /// Reads `[upstreamStart, upstreamEnd]` completely from the cross-session
+  /// hot block ring cache if covered (either within a single block or across
+  /// contiguous blocks), returning `null` on cache miss.
+  Uint8List? tryReadHotRange(int upstreamStart, int upstreamEnd) {
+    if (_hotBlocks.isEmpty || upstreamEnd < upstreamStart) return null;
+    final wanted = upstreamEnd - upstreamStart + 1;
+
+    // Fast path: single hot block covers entire requested range.
+    for (final b in _hotBlocks) {
+      if (b.start <= upstreamStart && b.end >= upstreamEnd) {
+        b.accessSeq = ++_hotAccessSeq;
+        hotCacheHits++;
+        final off = upstreamStart - b.start;
+        return Uint8List.fromList(Uint8List.sublistView(b.bytes, off, off + wanted));
+      }
+    }
+
+    // Multi-block contiguous stitch path.
+    final slices = <({Uint8List bytes, int start, int len})>[];
+    var cursor = upstreamStart;
+    while (cursor <= upstreamEnd) {
+      _HotBlock? match;
+      for (final b in _hotBlocks) {
+        if (b.start <= cursor && b.end >= cursor) {
+          if (match == null || b.end > match.end) {
+            match = b;
+          }
+        }
+      }
+      if (match == null) return null;
+      match.accessSeq = ++_hotAccessSeq;
+      final takeEnd = min(match.end, upstreamEnd);
+      final off = cursor - match.start;
+      final len = takeEnd - cursor + 1;
+      slices.add((bytes: match.bytes, start: off, len: len));
+      cursor = takeEnd + 1;
+    }
+
+    final out = Uint8List(wanted);
+    var writePos = 0;
+    for (final s in slices) {
+      out.setRange(writePos, writePos + s.len, s.bytes, s.start);
+      writePos += s.len;
+    }
+    hotCacheHits++;
+    return out;
   }
 
   Map<String, String> buildUpstreamHeaders(Map<String, String> extra) {
@@ -2035,6 +3235,14 @@ class _RegisteredStream {
     if (disposed) return;
     disposed = true;
     headCache = null;
+    _hotBlocks.clear();
+    hotCacheBytes = 0;
+    _hlsSegCache.clear();
+    hlsCacheBytes = 0;
+    hlsInFlight.clear();
+    hlsSegmentUrls = const [];
+    hlsSegmentIndex.clear();
+    prefetchStarts.clear();
     probeCancelToken?.cancel();
     if (probeRequests != null) {
       for (final req in probeRequests!.toList()) {
@@ -2052,8 +3260,26 @@ class _RegisteredStream {
       session.cancel();
     }
     sessions.clear();
+    totalInFlight = 0;
   }
 }
+
+class _InFlightChunkState {
+  _InFlightChunkState({
+    required this.index,
+    required this.startedMs,
+    required this.triggerHedge,
+  });
+
+  final int index;
+  final int startedMs;
+  final void Function() triggerHedge;
+  int receivedBytes = 0;
+  bool hasFirstByte = false;
+  bool hedged = false;
+}
+
+enum _RangeEnd { fatal, clientCancelled, supersededBySeek }
 
 class _RangeSession {
   _RangeSession({
@@ -2063,15 +3289,9 @@ class _RangeSession {
     required this.reqEnd,
     required this.headerOffset,
     required this.isOpenEndedStream,
-  }) {
-    final totalLen = reqEnd - reqStart + 1;
-    if (totalLen <= proxy.firstChunkSize) {
-      _totalChunks = 1;
-    } else {
-      final remaining = totalLen - proxy.firstChunkSize;
-      _totalChunks = 1 + ((remaining + proxy.chunkSize - 1) ~/ proxy.chunkSize);
-    }
-  }
+  }) : _nextScheduleOffset = reqStart;
+
+  static const int _flushThresholdBytes = 4 * 1024 * 1024; // 4 MB batch flush
 
   final LocalStreamProxy proxy;
   final _RegisteredStream entry;
@@ -2080,32 +3300,26 @@ class _RangeSession {
   final int headerOffset;
   final bool isOpenEndedStream;
 
-  late final int _totalChunks;
   final _CancellationToken _cancelToken = _CancellationToken();
   final Set<HttpClientRequest> _activeRequests = {};
   final Set<StreamSubscription<List<int>>> _activeSubs = {};
   final Map<int, Uint8List> _completedChunks = {};
+  final Map<int, _InFlightChunkState> _inFlightChunks = {};
 
   int _nextWriteIndex = 0;
   int _nextScheduleIndex = 0;
+  int _nextScheduleOffset;
   int inFlightCount = 0;
   int _inFlightBytes = 0;
   int cachedBytes = 0;
+  _RangeEnd? _end;
   Object? _fatalError;
   Completer<void>? _waiter;
+  Timer? _headHedgeTimer;
+  int? _armedHedgeIndex;
 
   bool get isCancelled => _cancelToken.isCancelled;
-
-  int _chunkStart(int index) {
-    if (index == 0) return reqStart;
-    return reqStart + proxy.firstChunkSize + (index - 1) * proxy.chunkSize;
-  }
-
-  int _chunkEnd(int index) {
-    final start = _chunkStart(index);
-    final size = index == 0 ? proxy.firstChunkSize : proxy.chunkSize;
-    return min(start + size - 1, reqEnd);
-  }
+  bool get _allScheduled => _nextScheduleOffset > reqEnd;
 
   /// Ensures chunk 0 is downloaded and validated before HTTP 200/206 response
   /// headers are committed to `libmpv`.
@@ -2116,47 +3330,139 @@ class _RangeSession {
         throw _fatalError!;
       }
       _pumpWorkers();
+      if (_completedChunks.containsKey(0)) break;
+      _armHeadHedgeTimer(0);
       await _waitForSignal();
     }
-    if (!_cancelToken.isCancelled && _fatalError != null) {
+    _cancelHeadHedgeTimer();
+    if (_end == _RangeEnd.fatal) {
       throw _fatalError!;
     }
   }
 
   Future<void> pipeTo(HttpResponse response) async {
     _pumpWorkers();
+    var unflushedBytes = 0;
 
-    while (!_cancelToken.isCancelled && _nextWriteIndex < _totalChunks) {
+    while (!_cancelToken.isCancelled &&
+        (!_allScheduled || _nextWriteIndex < _nextScheduleIndex)) {
       final chunk = _completedChunks.remove(_nextWriteIndex);
       if (chunk == null) {
         if (_fatalError != null) {
           throw _fatalError!;
         }
         _pumpWorkers();
+        if (_completedChunks.containsKey(_nextWriteIndex)) continue;
+        _armHeadHedgeTimer(_nextWriteIndex);
         await _waitForSignal();
         continue;
       }
 
+      if (_armedHedgeIndex == _nextWriteIndex) {
+        _cancelHeadHedgeTimer();
+      }
+
+      final isFirstChunk = _nextWriteIndex == 0;
       cachedBytes -= chunk.length;
       if (cachedBytes < 0) cachedBytes = 0;
       proxy._recomputeMemoryStats();
       _nextWriteIndex++;
 
-      // Refill sliding window immediately before flushing to client.
+      // Refill sliding window immediately before writing to client.
       _pumpWorkers();
 
       try {
         response.add(chunk);
-        await response.flush();
+        unflushedBytes += chunk.length;
+        // Avoid serial per-chunk flush stalls: flush immediately on chunk 0 for
+        // instant first-frame delivery, then only every 4 MB for TCP backpressure.
+        final isLastChunk = _allScheduled && _nextWriteIndex >= _nextScheduleIndex;
+        if (isFirstChunk ||
+            unflushedBytes >= _flushThresholdBytes ||
+            isLastChunk) {
+          await response.flush();
+          unflushedBytes = 0;
+        }
       } catch (_) {
         cancel();
         return;
       }
     }
 
-    if (!_cancelToken.isCancelled && _fatalError != null) {
+    _cancelHeadHedgeTimer();
+    if (!_cancelToken.isCancelled && unflushedBytes > 0) {
+      try {
+        await response.flush();
+      } catch (_) {}
+    }
+
+    if (_end == _RangeEnd.fatal) {
       throw _fatalError!;
     }
+  }
+
+  void _armHeadHedgeTimer(int headIndex) {
+    if (_cancelToken.isCancelled || entry.disposed) return;
+    final state = _inFlightChunks[headIndex];
+    if (state == null || state.hedged) return;
+    if (_armedHedgeIndex == headIndex && _headHedgeTimer != null) return;
+
+    _cancelHeadHedgeTimer();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final elapsedMs = max(0, now - state.startedMs);
+    final delayMs =
+        max(10, entry.effectiveHedgeDelay.inMilliseconds - elapsedMs);
+    _armedHedgeIndex = headIndex;
+    _headHedgeTimer = Timer(Duration(milliseconds: delayMs), () {
+      _headHedgeTimer = null;
+      _armedHedgeIndex = null;
+      if (_cancelToken.isCancelled || entry.disposed) return;
+      final current = _inFlightChunks[headIndex];
+      if (current == null || current.hedged) return;
+      final checkNow = DateTime.now().millisecondsSinceEpoch;
+      final totalElapsedMs = max(1, checkNow - current.startedMs);
+      final avgBps = current.receivedBytes * 1000.0 / totalElapsedMs;
+      final aggBps = entry.speedMeter.bytesPerSecond();
+      // Suppress duplicate HoL hedging when the entire stream is clearly inside
+      // an account-level UID global-bandwidth bucket (< 750 KB/s across >= 2
+      // active workers) and the head chunk is actively making progress. Only
+      // hedge on a truly dead/hung socket (0 bytes) or isolated single-socket
+      // tail stall while aggregate stream throughput is healthy.
+      final inGlobalBucketThrottle = current.hasFirstByte &&
+          (entry.totalInFlight >= 2 || entry.isNonVipBoost) &&
+          aggBps > 0 &&
+          aggBps < LocalStreamProxy.accountBucketHedgeSuppressBps;
+      if (!current.hasFirstByte ||
+          (!inGlobalBucketThrottle && avgBps < entry.effectiveHedgeMinBps)) {
+        current.hedged = true;
+        entry.hedgeCount++;
+        current.triggerHedge();
+      }
+    });
+  }
+
+  void _cancelHeadHedgeTimer() {
+    _headHedgeTimer?.cancel();
+    _headHedgeTimer = null;
+    _armedHedgeIndex = null;
+  }
+
+  /// Ramps piece size up from the first chunk, doubling after each full round of
+  /// parallel workers. Starting every worker on a full-size piece would split
+  /// bandwidth evenly across them and leave the player without contiguous data
+  /// until the whole round finishes (e.g. 8 x 4 MB right after a seek).
+  int _pieceSizeFor(int index) {
+    var size = entry.effectiveFirstChunkSize;
+    if (index == 0) return size;
+    final full = entry.effectiveChunkSize;
+    // Non-VIP pieces are already small and throttled per connection.
+    if (entry.isNonVipBoost) return full;
+    for (var round = index ~/ entry.streamConcurrencyCap;
+        round > 0 && size < full;
+        round--) {
+      size *= 2;
+    }
+    return min(size, full);
   }
 
   void _pumpWorkers() {
@@ -2166,17 +3472,18 @@ class _RangeSession {
 
     final allowedConcurrency =
         min(entry.streamConcurrencyCap, max(1, entry.effectiveConcurrency));
-    final windowChunks = entry.hasMultipleMirrors
-        ? max(proxy.maxBufferedChunks, allowedConcurrency + 4)
-        : proxy.maxBufferedChunks;
+    final windowChunks = max(
+      entry.effectiveMaxBufferedChunks,
+      allowedConcurrency + 4,
+    );
 
     while (!_cancelToken.isCancelled &&
-        _nextScheduleIndex < _totalChunks &&
-        inFlightCount < allowedConcurrency &&
+        !_allScheduled &&
         _nextScheduleIndex < _nextWriteIndex + windowChunks) {
       final idx = _nextScheduleIndex;
-      final vStart = _chunkStart(idx);
-      final vEnd = _chunkEnd(idx);
+      final pieceSize = _pieceSizeFor(idx);
+      final vStart = _nextScheduleOffset;
+      final vEnd = min(vStart + pieceSize - 1, reqEnd);
       final len = vEnd - vStart + 1;
 
       final projected = proxy.currentBufferedBytes + _inFlightBytes + len;
@@ -2184,14 +3491,47 @@ class _RangeSession {
         break;
       }
 
+      // 0ms fast path: check shared cross-session hot block cache first without
+      // consuming any network concurrency slot.
+      final upStart = vStart + headerOffset;
+      final upEnd = vEnd + headerOffset;
+      // headCache is already stripped; hot blocks use upstream offsets.
+      final head = entry.headCache;
+      final hotBytes = head != null && vEnd < head.length
+          ? Uint8List.sublistView(head, vStart, vEnd + 1)
+          : entry.tryReadHotRange(upStart, upEnd);
+      if (hotBytes != null) {
+        _nextScheduleIndex++;
+        _nextScheduleOffset = vEnd + 1;
+        _completedChunks[idx] = hotBytes;
+        cachedBytes += hotBytes.length;
+        proxy._recomputeMemoryStats();
+        _signalWaiter();
+        continue;
+      }
+
+      // Enforce stream-wide global concurrency cap so dual Range probes never
+      // double up and trigger upstream 429 storms. A session whose very next
+      // chunk is not even in flight may borrow one extra slot: FFmpeg keeps the
+      // old connection open until the new Range response arrives, so after a
+      // seek the old session would otherwise starve the request replacing it.
+      final slotLimit = idx == _nextWriteIndex
+          ? allowedConcurrency + 1
+          : allowedConcurrency;
+      if (entry.totalInFlight >= slotLimit) {
+        break;
+      }
+
       _nextScheduleIndex++;
+      _nextScheduleOffset = vEnd + 1;
       inFlightCount++;
+      entry.totalInFlight++;
       _inFlightBytes += len;
       unawaited(
         _downloadChunk(
           idx,
-          vStart + headerOffset,
-          vEnd + headerOffset,
+          upStart,
+          upEnd,
           len,
         ),
       );
@@ -2204,256 +3544,471 @@ class _RangeSession {
     int upstreamEnd,
     int expectedLen,
   ) async {
+    final startedMs = DateTime.now().millisecondsSinceEpoch;
     try {
-      final data =
-          await _fetchChunkWithRetry(upstreamStart, upstreamEnd, expectedLen);
+      final data = await _fetchChunkWithHedging(
+        index,
+        upstreamStart,
+        upstreamEnd,
+        expectedLen,
+      );
+      final elapsedMs = max(1, DateTime.now().millisecondsSinceEpoch - startedMs);
       inFlightCount--;
+      if (entry.totalInFlight > 0) entry.totalInFlight--;
       _inFlightBytes = max(0, _inFlightBytes - expectedLen);
+      _inFlightChunks.remove(index);
 
-      if (_cancelToken.isCancelled || entry.disposed) return;
+      if (_cancelToken.isCancelled || entry.disposed) {
+        entry.notifySessionsToPump();
+        return;
+      }
 
-      if (entry.doviProfile == null) {
-        final found = LocalStreamProxy.detectDoviProfileFromBytes(data);
-        if (found != null) {
-          entry.doviProfile = found;
+      // Adaptive slow single-connection detection: if VIP tier is unknown and
+      // chunk 0 measures < 500 KB/s per connection, automatically switch
+      // remaining chunks into non-VIP high-concurrency 512 KB sprint mode!
+      if (index == 0 &&
+          entry.isVipAccount == null &&
+          !entry.isNonVipBoost &&
+          data.length >= 64 * 1024 &&
+          elapsedMs >= 150) {
+        final singleConnBps = data.length * 1000.0 / elapsedMs;
+        if (singleConnBps < LocalStreamProxy.adaptiveSlowSingleConnThresholdBps) {
+          entry.activateNonVipBoost(
+            allowChunkResize: !proxy.hasCustomChunkSize,
+            allowConcurrencyBoost: !proxy.hasCustomMaxConcurrency,
+            allowWindowBoost: !proxy.hasCustomMaxBufferedChunks,
+            allowHedgeRelax: !proxy.hasCustomHedgeConfig,
+          );
         }
       }
+
+      entry.putHotBlock(upstreamStart, data);
+      entry.recordChunkSuccess(data.length);
 
       _completedChunks[index] = data;
       cachedBytes += data.length;
       proxy._recomputeMemoryStats();
       _signalWaiter();
       _pumpWorkers();
+      entry.notifySessionsToPump();
     } on _CancelledException {
       inFlightCount--;
+      if (entry.totalInFlight > 0) entry.totalInFlight--;
       _inFlightBytes = max(0, _inFlightBytes - expectedLen);
+      _inFlightChunks.remove(index);
+      entry.notifySessionsToPump();
     } catch (err) {
       inFlightCount--;
+      if (entry.totalInFlight > 0) entry.totalInFlight--;
       _inFlightBytes = max(0, _inFlightBytes - expectedLen);
+      _inFlightChunks.remove(index);
       if (!_cancelToken.isCancelled) {
-        _fatalError ??= err;
-        cancel();
+        _fatalError = err;
+        cancel(_RangeEnd.fatal);
       }
+      entry.notifySessionsToPump();
+    }
+  }
+
+  /// Wraps [_fetchChunkWithRetry] with Head-of-Line slow/stall hedging: if the
+  /// head chunk stalls longer than [LocalStreamProxy.hedgeDelay] at less than
+  /// [LocalStreamProxy.hedgeMinBytesPerSecond], races a backup Range request
+  /// (preferring an alternate mirror or fresh connection) and cancels the loser.
+  Future<Uint8List> _fetchChunkWithHedging(
+    int index,
+    int upstreamStart,
+    int upstreamEnd,
+    int expectedLen,
+  ) async {
+    final race = Completer<Uint8List>();
+    final primaryCancel = _CancellationToken();
+    _CancellationToken? hedgeCancel;
+    var activeRacers = 1;
+    Object? lastErr;
+    int? primaryMirrorIndex;
+
+    void cancelRacers() {
+      primaryCancel.cancel();
+      hedgeCancel?.cancel();
+    }
+
+    _cancelToken.addListener(cancelRacers);
+
+    late final _InFlightChunkState tracker;
+    tracker = _InFlightChunkState(
+      index: index,
+      startedMs: DateTime.now().millisecondsSinceEpoch,
+      triggerHedge: () {
+        if (race.isCompleted || _cancelToken.isCancelled || entry.disposed) {
+          return;
+        }
+        final hc = _CancellationToken();
+        hedgeCancel = hc;
+        activeRacers++;
+        final avoid = primaryMirrorIndex != null ? {primaryMirrorIndex!} : null;
+        unawaited(
+          _fetchChunkWithRetry(
+            upstreamStart,
+            upstreamEnd,
+            expectedLen,
+            racerCancel: hc,
+            initialAvoidMirrors: avoid,
+          ).then((bytes) {
+            if (!race.isCompleted) {
+              primaryCancel.cancel();
+              race.complete(bytes);
+            }
+          }).catchError((Object err) {
+            activeRacers--;
+            if (err is! _CancelledException) {
+              lastErr ??= err;
+            }
+            if (activeRacers <= 0 && !race.isCompleted) {
+              race.completeError(
+                lastErr ?? const _CancelledException(),
+              );
+            }
+          }),
+        );
+      },
+    );
+    _inFlightChunks[index] = tracker;
+
+    unawaited(
+      _fetchChunkWithRetry(
+        upstreamStart,
+        upstreamEnd,
+        expectedLen,
+        racerCancel: primaryCancel,
+        onMirrorChosen: (mIdx) => primaryMirrorIndex = mIdx,
+        onBytesProgress: (bytes) {
+          tracker.hasFirstByte = true;
+          tracker.receivedBytes += bytes;
+        },
+      ).then((bytes) {
+        if (!race.isCompleted) {
+          hedgeCancel?.cancel();
+          race.complete(bytes);
+        }
+      }).catchError((Object err) {
+        activeRacers--;
+        if (err is! _CancelledException) {
+          lastErr ??= err;
+        }
+        if (activeRacers <= 0 && !race.isCompleted) {
+          race.completeError(
+            lastErr ?? const _CancelledException(),
+          );
+        }
+      }),
+    );
+
+    try {
+      return await race.future;
+    } finally {
+      _cancelToken.removeListener(cancelRacers);
+      cancelRacers();
     }
   }
 
   Future<Uint8List> _fetchChunkWithRetry(
     int upstreamStart,
     int upstreamEnd,
-    int expectedLen,
-  ) async {
+    int expectedLen, {
+    _CancellationToken? racerCancel,
+    Set<int>? initialAvoidMirrors,
+    void Function(int mirrorIndex)? onMirrorChosen,
+    void Function(int deltaBytes)? onBytesProgress,
+  }) async {
+    bool isAborted() =>
+        _cancelToken.isCancelled ||
+        (racerCancel?.isCancelled ?? false) ||
+        entry.disposed;
+
+    final effectiveCancel = _CancellationToken();
+    void propagateCancel() => effectiveCancel.cancel();
+    _cancelToken.addListener(propagateCancel);
+    racerCancel?.addListener(propagateCancel);
+
     Object? lastError;
-    final avoidMirrors = <int>{};
-    for (var attempt = 0; attempt <= proxy.maxChunkRetries; attempt++) {
-      if (_cancelToken.isCancelled || entry.disposed) {
-        throw const _CancelledException();
-      }
-      if (attempt > 0) {
-        final hasHealthyAlt = entry.hasMultipleMirrors && entry.hasHealthyAlternate;
-        // Immediate switch if another mirror CDN is healthy; exponential wait otherwise.
-        final backoffMs = hasHealthyAlt
-            ? min(250, 50 * attempt)
-            : min(3000, 250 * (1 << (attempt - 1)));
-        await Future<void>.delayed(Duration(milliseconds: backoffMs));
-        if (_cancelToken.isCancelled || entry.disposed) {
+    final avoidMirrors = <int>{...?initialAvoidMirrors};
+    try {
+      for (var attempt = 0; attempt <= proxy.maxChunkRetries; attempt++) {
+        if (isAborted()) {
           throw const _CancelledException();
         }
-      }
-
-      final lease = entry.acquireMirrorForAttempt(avoidIndices: avoidMirrors);
-      final mirror = lease.mirror;
-      final mirrorIdx = lease.index;
-      final startedMs = DateTime.now().millisecondsSinceEpoch;
-      HttpClientRequest? activeReq;
-      StreamSubscription<List<int>>? sub;
-      try {
-        final targetOverride = (attempt == 0 && mirror.resolvedUrl != null)
-            ? mirror.resolvedUrl.toString()
-            : mirror.url;
-        final opened = await proxy._openUpstreamWithRedirects(
-          entry,
-          extraHeaders: {'Range': 'bytes=$upstreamStart-$upstreamEnd'},
-          cancelToken: _cancelToken,
-          activeRequests: _activeRequests,
-          preferResolvedUrl: attempt == 0 && entry.resolvedUrl != null,
-          targetUrlOverride: targetOverride,
-        );
-        activeReq = opened.request;
-        final res = opened.response;
-
-        // Hard non-retryable auth / missing resource errors.
-        if (res.statusCode == HttpStatus.notFound ||
-            res.statusCode == HttpStatus.gone ||
-            res.statusCode == HttpStatus.unauthorized) {
-          LocalStreamProxy._abortSilently(activeReq, res);
-          _activeRequests.remove(activeReq);
-          if (mirror.resolvedUrl != null && attempt == 0) {
-            mirror.resolvedUrl = null;
-            continue;
+        if (attempt > 0) {
+          final hasHealthyAlt =
+              entry.hasMultipleMirrors && entry.hasHealthyAlternate;
+          // Immediate switch if another mirror CDN is healthy; exponential wait otherwise.
+          final backoffMs = hasHealthyAlt
+              ? min(250, 50 * attempt)
+              : min(3000, 250 * (1 << (attempt - 1)));
+          await Future<void>.delayed(Duration(milliseconds: backoffMs));
+          if (isAborted()) {
+            throw const _CancelledException();
           }
-          if (entry.hasMultipleMirrors) {
-            mirror.markFailure(DateTime.now().millisecondsSinceEpoch);
-            avoidMirrors.add(mirrorIdx);
-            if (entry.hasHealthyAlternate) {
+        }
+
+        final lease = entry.acquireMirrorForAttempt(avoidIndices: avoidMirrors);
+        final mirror = lease.mirror;
+        final mirrorIdx = lease.index;
+        onMirrorChosen?.call(mirrorIdx);
+        final startedMs = DateTime.now().millisecondsSinceEpoch;
+        HttpClientRequest? activeReq;
+        StreamSubscription<List<int>>? sub;
+        Completer<void>? activeDone;
+
+        void onEffectiveCancelled() {
+          if (activeDone != null && !activeDone.isCompleted) {
+            activeDone.completeError(const _CancelledException());
+          }
+          if (sub != null) {
+            _activeSubs.remove(sub);
+            unawaited(sub.cancel());
+          }
+          if (activeReq != null) {
+            _activeRequests.remove(activeReq);
+            try {
+              activeReq.abort();
+            } catch (_) {}
+          }
+        }
+
+        effectiveCancel.addListener(onEffectiveCancelled);
+        try {
+          final targetOverride = (attempt == 0 && mirror.resolvedUrl != null)
+              ? mirror.resolvedUrl.toString()
+              : mirror.url;
+          final opened = await proxy._openUpstreamWithRedirects(
+            entry,
+            extraHeaders: {'Range': 'bytes=$upstreamStart-$upstreamEnd'},
+            cancelToken: effectiveCancel,
+            activeRequests: _activeRequests,
+            preferResolvedUrl: attempt == 0 && entry.resolvedUrl != null,
+            targetUrlOverride: targetOverride,
+          );
+          activeReq = opened.request;
+          final res = opened.response;
+
+          // Hard non-retryable auth / missing resource errors.
+          if (res.statusCode == HttpStatus.notFound ||
+              res.statusCode == HttpStatus.gone ||
+              res.statusCode == HttpStatus.unauthorized) {
+            LocalStreamProxy._abortSilently(activeReq, res);
+            _activeRequests.remove(activeReq);
+            if (mirror.resolvedUrl != null && attempt == 0) {
+              mirror.resolvedUrl = null;
               lastError = _NonRetryableUpstreamException(res.statusCode);
               continue;
             }
+            if (entry.hasMultipleMirrors) {
+              mirror.markFailure(DateTime.now().millisecondsSinceEpoch);
+              avoidMirrors.add(mirrorIdx);
+              if (entry.hasHealthyAlternate) {
+                lastError = _NonRetryableUpstreamException(res.statusCode);
+                continue;
+              }
+            }
+            throw _NonRetryableUpstreamException(res.statusCode);
           }
-          throw _NonRetryableUpstreamException(res.statusCode);
-        }
 
-        // Concurrency throttle / risk-control responses (403 / 429 / 503 / 502):
-        // isolate failing mirror immediately & back off concurrency when pool-wide.
-        if (res.statusCode == HttpStatus.forbidden ||
-            res.statusCode == HttpStatus.tooManyRequests ||
-            res.statusCode == HttpStatus.serviceUnavailable ||
-            res.statusCode == HttpStatus.badGateway) {
-          final status = res.statusCode;
-          LocalStreamProxy._abortSilently(activeReq, res);
-          _activeRequests.remove(activeReq);
-          mirror.markFailure(DateTime.now().millisecondsSinceEpoch);
-          avoidMirrors.add(mirrorIdx);
-          if (mirror.resolvedUrl != null && status == HttpStatus.forbidden) {
-            mirror.resolvedUrl = null;
+          // Concurrency throttle / risk-control responses (403 / 429 / 503 / 502):
+          // isolate failing mirror immediately & rate-limit pool backoff (3s cooldown).
+          if (res.statusCode == HttpStatus.forbidden ||
+              res.statusCode == HttpStatus.tooManyRequests ||
+              res.statusCode == HttpStatus.serviceUnavailable ||
+              res.statusCode == HttpStatus.badGateway) {
+            final status = res.statusCode;
+            LocalStreamProxy._abortSilently(activeReq, res);
+            _activeRequests.remove(activeReq);
+            mirror.markFailure(DateTime.now().millisecondsSinceEpoch);
+            avoidMirrors.add(mirrorIdx);
+            if (mirror.resolvedUrl != null && status == HttpStatus.forbidden) {
+              mirror.resolvedUrl = null;
+            }
+            if (!entry.hasMultipleMirrors || !entry.hasHealthyAlternate) {
+              entry.backOffConcurrency();
+            }
+            lastError = _NonRetryableUpstreamException(status);
+            continue;
           }
-          if (!entry.hasMultipleMirrors || !entry.hasHealthyAlternate) {
-            entry.backOffConcurrency();
-          }
-          lastError = _NonRetryableUpstreamException(status);
-          continue;
-        }
 
-        if (res.statusCode != HttpStatus.partialContent &&
-            !(res.statusCode == HttpStatus.ok && upstreamStart == 0)) {
-          LocalStreamProxy._abortSilently(activeReq, res);
-          _activeRequests.remove(activeReq);
-          throw HttpException(
-            'Unexpected status ${res.statusCode} for range $upstreamStart-$upstreamEnd',
-          );
-        }
-
-        // Reject text/html or application/json error pages even if upstream returned 200/206.
-        final respCt = res.headers.value(HttpHeaders.contentTypeHeader);
-        if (LocalStreamProxy._isErrorContentType(respCt)) {
-          LocalStreamProxy._abortSilently(activeReq, res);
-          _activeRequests.remove(activeReq);
-          mirror.markFailure(DateTime.now().millisecondsSinceEpoch);
-          avoidMirrors.add(mirrorIdx);
-          if (!entry.hasMultipleMirrors || !entry.hasHealthyAlternate) {
-            entry.backOffConcurrency();
-          }
-          throw HttpException(
-            'Rejected non-media Content-Type ($respCt) for range $upstreamStart-$upstreamEnd',
-          );
-        }
-
-        // Verify Content-Range start matches requested upstreamStart when 206.
-        if (res.statusCode == HttpStatus.partialContent) {
-          final crStart = LocalStreamProxy._parseContentRangeStart(
-            res.headers.value(HttpHeaders.contentRangeHeader),
-          );
-          if (crStart != null && crStart != upstreamStart) {
+          if (res.statusCode != HttpStatus.partialContent &&
+              !(res.statusCode == HttpStatus.ok && upstreamStart == 0)) {
             LocalStreamProxy._abortSilently(activeReq, res);
             _activeRequests.remove(activeReq);
             throw HttpException(
-              'Mismatched Content-Range start $crStart != $upstreamStart',
+              'Unexpected status ${res.statusCode} for range $upstreamStart-$upstreamEnd',
             );
           }
-        }
 
-        if (opened.finalUri.toString() != mirror.url) {
-          mirror.resolvedUrl = opened.finalUri;
-        }
+          // Reject text/html or application/json error pages even if upstream returned 200/206.
+          final respCt = res.headers.value(HttpHeaders.contentTypeHeader);
+          if (LocalStreamProxy._isErrorContentType(respCt)) {
+            LocalStreamProxy._abortSilently(activeReq, res);
+            _activeRequests.remove(activeReq);
+            mirror.markFailure(DateTime.now().millisecondsSinceEpoch);
+            avoidMirrors.add(mirrorIdx);
+            if (!entry.hasMultipleMirrors || !entry.hasHealthyAlternate) {
+              entry.backOffConcurrency();
+            }
+            throw HttpException(
+              'Rejected non-media Content-Type ($respCt) for range $upstreamStart-$upstreamEnd',
+            );
+          }
 
-        final buffer = Uint8List(expectedLen);
-        var offset = 0;
-        final done = Completer<void>();
+          // Verify Content-Range start matches requested upstreamStart when 206.
+          if (res.statusCode == HttpStatus.partialContent) {
+            final crStart = LocalStreamProxy._parseContentRangeStart(
+              res.headers.value(HttpHeaders.contentRangeHeader),
+            );
+            if (crStart != null && crStart != upstreamStart) {
+              LocalStreamProxy._abortSilently(activeReq, res);
+              _activeRequests.remove(activeReq);
+              throw HttpException(
+                'Mismatched Content-Range start $crStart != $upstreamStart',
+              );
+            }
+          }
 
-        sub = res.listen(
-          (piece) {
-            if (_cancelToken.isCancelled || entry.disposed) {
+          if (opened.finalUri.toString() != mirror.url) {
+            mirror.resolvedUrl = opened.finalUri;
+          }
+
+          final exactContentLength = res.contentLength <= expectedLen &&
+              (res.contentLength >= 0 || res.statusCode == HttpStatus.partialContent);
+          final buffer = Uint8List(expectedLen);
+          var offset = 0;
+          var streamEndedNormally = false;
+          final done = Completer<void>();
+          activeDone = done;
+          Timer? idleTimer;
+
+          void resetIdleTimer() {
+            idleTimer?.cancel();
+            idleTimer = Timer(proxy.idleChunkTimeout, () {
               if (!done.isCompleted) {
-                done.completeError(const _CancelledException());
+                done.completeError(
+                  TimeoutException(
+                    'Chunk idle stall > ${proxy.idleChunkTimeout.inSeconds}s',
+                  ),
+                );
               }
-              return;
-            }
-            if (piece.isEmpty) return;
-            entry.speedMeter.record(piece.length);
-            final remaining = expectedLen - offset;
-            if (remaining <= 0) {
-              if (!done.isCompleted) done.complete();
-              return;
-            }
-            final toCopy = piece.length <= remaining ? piece.length : remaining;
-            buffer.setRange(offset, offset + toCopy, piece, 0);
-            offset += toCopy;
-            if (offset >= expectedLen && !done.isCompleted) {
-              done.complete();
-            }
-          },
-          onDone: () {
-            if (!done.isCompleted) done.complete();
-          },
-          onError: (Object e) {
-            if (!done.isCompleted) done.completeError(e);
-          },
-          cancelOnError: true,
-        );
-        _activeSubs.add(sub);
+            });
+          }
 
-        await done.future.timeout(proxy.chunkTimeout);
+          try {
+            resetIdleTimer();
+            sub = res.listen(
+              (piece) {
+                if (isAborted()) {
+                  if (!done.isCompleted) {
+                    done.completeError(const _CancelledException());
+                  }
+                  return;
+                }
+                if (piece.isEmpty) return;
+                resetIdleTimer();
+                entry.speedMeter.record(piece.length);
+                onBytesProgress?.call(piece.length);
+                final remaining = expectedLen - offset;
+                if (remaining > 0) {
+                  final toCopy =
+                      piece.length <= remaining ? piece.length : remaining;
+                  buffer.setRange(offset, offset + toCopy, piece, 0);
+                  offset += toCopy;
+                }
+                // CRITICAL Keep-Alive fix: for exact 206 Range responses
+                // (Content-Length == expectedLen), wait for natural `onDone`
+                // instead of completing in `onData` + calling `sub.cancel()`,
+                // so Dart's HttpClient returns the TLS socket to the Keep-Alive
+                // pool instead of destroying and re-handshaking every chunk!
+                if (!exactContentLength &&
+                    offset >= expectedLen &&
+                    !done.isCompleted) {
+                  done.complete();
+                }
+              },
+              onDone: () {
+                streamEndedNormally = true;
+                if (!done.isCompleted) done.complete();
+              },
+              onError: (Object e) {
+                if (!done.isCompleted) done.completeError(e);
+              },
+              cancelOnError: true,
+            );
+            _activeSubs.add(sub);
 
-        _activeSubs.remove(sub);
-        await sub.cancel();
-        _activeRequests.remove(activeReq);
+            await done.future.timeout(proxy.chunkTimeout);
+          } finally {
+            idleTimer?.cancel();
+          }
 
-        if (offset < expectedLen) {
+          _activeSubs.remove(sub);
+          if (!streamEndedNormally) {
+            await sub.cancel();
+          }
+          _activeRequests.remove(activeReq);
+
+          if (offset < expectedLen) {
+            mirror.markFailure(DateTime.now().millisecondsSinceEpoch);
+            avoidMirrors.add(mirrorIdx);
+            throw HttpException(
+              'Truncated chunk $upstreamStart-$upstreamEnd: got $offset/$expectedLen bytes',
+            );
+          }
+          mirror.markSuccess(DateTime.now().millisecondsSinceEpoch - startedMs);
+          return buffer;
+        } on _CancelledException {
+          if (sub != null) {
+            _activeSubs.remove(sub);
+            unawaited(sub.cancel());
+          }
+          if (activeReq != null) {
+            _activeRequests.remove(activeReq);
+            try {
+              activeReq.abort();
+            } catch (_) {}
+          }
+          rethrow;
+        } on _NonRetryableUpstreamException {
+          rethrow;
+        } catch (e) {
+          if (sub != null) {
+            _activeSubs.remove(sub);
+            unawaited(sub.cancel());
+          }
+          if (activeReq != null) {
+            _activeRequests.remove(activeReq);
+            try {
+              activeReq.abort();
+            } catch (_) {}
+          }
+          if (isAborted()) {
+            throw const _CancelledException();
+          }
           mirror.markFailure(DateTime.now().millisecondsSinceEpoch);
           avoidMirrors.add(mirrorIdx);
-          throw HttpException(
-            'Truncated chunk $upstreamStart-$upstreamEnd: got $offset/$expectedLen bytes',
-          );
+          lastError = e;
+        } finally {
+          effectiveCancel.removeListener(onEffectiveCancelled);
+          entry.releaseMirror(mirror);
         }
-        mirror.markSuccess(DateTime.now().millisecondsSinceEpoch - startedMs);
-        return buffer;
-      } on _CancelledException {
-        if (sub != null) {
-          _activeSubs.remove(sub);
-          unawaited(sub.cancel());
-        }
-        if (activeReq != null) {
-          _activeRequests.remove(activeReq);
-          try {
-            activeReq.abort();
-          } catch (_) {}
-        }
-        rethrow;
-      } on _NonRetryableUpstreamException {
-        rethrow;
-      } catch (e) {
-        if (sub != null) {
-          _activeSubs.remove(sub);
-          unawaited(sub.cancel());
-        }
-        if (activeReq != null) {
-          _activeRequests.remove(activeReq);
-          try {
-            activeReq.abort();
-          } catch (_) {}
-        }
-        mirror.markFailure(DateTime.now().millisecondsSinceEpoch);
-        avoidMirrors.add(mirrorIdx);
-        lastError = e;
-      } finally {
-        entry.releaseMirror(mirror);
       }
-    }
 
-    throw lastError ?? const HttpException('Failed to download range chunk');
+      throw lastError ?? const HttpException('Failed to download range chunk');
+    } finally {
+      _cancelToken.removeListener(propagateCancel);
+      racerCancel?.removeListener(propagateCancel);
+    }
   }
 
-  void cancel() {
+  void cancel([_RangeEnd reason = _RangeEnd.clientCancelled]) {
     if (_cancelToken.isCancelled) return;
+    _end = reason;
+    _cancelHeadHedgeTimer();
     _cancelToken.cancel();
 
     for (final sub in _activeSubs.toList()) {
@@ -2468,6 +4023,7 @@ class _RangeSession {
     }
     _activeRequests.clear();
 
+    _inFlightChunks.clear();
     _completedChunks.clear();
     cachedBytes = 0;
     proxy._recomputeMemoryStats();

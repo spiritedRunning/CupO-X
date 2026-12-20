@@ -33,11 +33,13 @@ class _LibraryPageState extends State<LibraryPage> {
   void initState() {
     super.initState();
     widget.sourceManager.addListener(_refresh);
+    widget.sourceManager.storage.watchHistoryRevision.addListener(_refresh);
   }
 
   @override
   void dispose() {
     widget.sourceManager.removeListener(_refresh);
+    widget.sourceManager.storage.watchHistoryRevision.removeListener(_refresh);
     super.dispose();
   }
 
@@ -53,6 +55,7 @@ class _LibraryPageState extends State<LibraryPage> {
         content: const Text('确认清空全部观影记录与断点进度吗？此操作不可撤销。'),
         actions: [
           TextButton(
+            autofocus: true,
             onPressed: () => Navigator.of(ctx).pop(false),
             child: const Text('取消'),
           ),
@@ -65,7 +68,6 @@ class _LibraryPageState extends State<LibraryPage> {
     );
     if (ok == true) {
       await widget.sourceManager.storage.clearWatchHistory();
-      if (mounted) setState(() {});
     }
   }
 
@@ -221,7 +223,6 @@ class _LibraryPageState extends State<LibraryPage> {
                 onTap: () async {
                   await widget.sourceManager.storage
                       .removeWatchHistory(item.vodKey);
-                  if (mounted) setState(() {});
                 },
                 builder: (_, focused, hovered) => Container(
                   padding: const EdgeInsets.all(4),

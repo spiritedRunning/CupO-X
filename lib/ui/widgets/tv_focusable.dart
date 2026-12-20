@@ -62,6 +62,41 @@ abstract final class CupoFocusNavigationTracker {
     return DateTime.now().difference(ts) <= activeWindow;
   }
 
+  static bool _isNeverScrollable(ScrollPhysics? physics) {
+    var current = physics;
+    while (current != null) {
+      if (current is NeverScrollableScrollPhysics) return true;
+      current = current.parent;
+    }
+    return false;
+  }
+
+  /// Walks ancestor elements to find the nearest enclosing [ScrollableState]
+  /// along [axis] that can actually scroll (skipping `NeverScrollableScrollPhysics`
+  /// and shrink-wrapped zero-extent inner scrollables).
+  static ScrollableState? _findEffectiveScrollable(
+    BuildContext context, {
+    required Axis axis,
+  }) {
+    ScrollableState? match;
+    context.visitAncestorElements((element) {
+      if (element is StatefulElement && element.state is ScrollableState) {
+        final state = element.state as ScrollableState;
+        if (axisDirectionToAxis(state.axisDirection) == axis) {
+          final pos = state.position;
+          final isUnscrollable = _isNeverScrollable(state.widget.physics) ||
+              (pos.hasContentDimensions && pos.maxScrollExtent <= 0.0);
+          if (!isUnscrollable) {
+            match = state;
+            return false;
+          }
+        }
+      }
+      return true;
+    });
+    return match;
+  }
+
   /// Ensures [context] is visible inside enclosing vertical and/or horizontal
   /// scrollables without shoving already-visible horizontal items off to the
   /// left when moving right along category/filter strips.
@@ -73,7 +108,7 @@ abstract final class CupoFocusNavigationTracker {
     final targetRo = context.findRenderObject();
     if (targetRo == null) return;
 
-    final hScroll = Scrollable.maybeOf(context, axis: Axis.horizontal);
+    final hScroll = _findEffectiveScrollable(context, axis: Axis.horizontal);
     if (hScroll != null && targetRo is RenderBox && targetRo.hasSize) {
       final vpRo = hScroll.context.findRenderObject();
       if (vpRo is RenderBox && vpRo.hasSize) {
@@ -99,7 +134,7 @@ abstract final class CupoFocusNavigationTracker {
       }
     }
 
-    final vScroll = Scrollable.maybeOf(context, axis: Axis.vertical);
+    final vScroll = _findEffectiveScrollable(context, axis: Axis.vertical);
     if (vScroll != null) {
       vScroll.position.ensureVisible(
         targetRo,
@@ -126,6 +161,7 @@ class CupoFocusPill extends StatefulWidget {
     this.leading,
     this.trailing,
     this.focusNode,
+    this.autofocus = false,
     this.onFocusChange,
     this.onKeyEvent,
     this.padding = const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
@@ -144,6 +180,7 @@ class CupoFocusPill extends StatefulWidget {
   final Widget? leading;
   final Widget? trailing;
   final FocusNode? focusNode;
+  final bool autofocus;
   final ValueChanged<bool>? onFocusChange;
   final KeyEventResult Function(FocusNode node, KeyEvent event)? onKeyEvent;
   final EdgeInsetsGeometry padding;
@@ -225,6 +262,7 @@ class _CupoFocusPillState extends State<CupoFocusPill> {
 
     return Focus(
       focusNode: widget.focusNode,
+      autofocus: widget.autofocus,
       canRequestFocus: true,
       skipTraversal: false,
       onFocusChange: _handleFocusChange,
@@ -332,7 +370,9 @@ class CupoFocusableBox extends StatefulWidget {
     this.skipTraversal = false,
     this.ensureVisibleOnFocus = true,
     this.onFocusChange,
+    this.onHoverChange,
     this.onLongPress,
+    this.onKeyEvent,
   });
 
   final VoidCallback? onTap;
@@ -344,6 +384,8 @@ class CupoFocusableBox extends StatefulWidget {
   final bool skipTraversal;
   final bool ensureVisibleOnFocus;
   final ValueChanged<bool>? onFocusChange;
+  final ValueChanged<bool>? onHoverChange;
+  final KeyEventResult Function(FocusNode node, KeyEvent event)? onKeyEvent;
 
   @override
   State<CupoFocusableBox> createState() => _CupoFocusableBoxState();
@@ -382,8 +424,12 @@ class _CupoFocusableBoxState extends State<CupoFocusableBox> {
         }
         widget.onFocusChange?.call(focused);
       },
-      onKeyEvent: (_, event) {
+      onKeyEvent: (node, event) {
         CupoFocusNavigationTracker.recordKeyEvent(event);
+        final customResult = widget.onKeyEvent?.call(node, event);
+        if (customResult == KeyEventResult.handled) {
+          return KeyEventResult.handled;
+        }
         if (event is KeyDownEvent &&
             widget.onTap != null &&
             isTvActivateKey(event.logicalKey)) {
@@ -398,9 +444,11 @@ class _CupoFocusableBoxState extends State<CupoFocusableBox> {
             : MouseCursor.defer,
         onEnter: (_) {
           if (!_hovered) setState(() => _hovered = true);
+          widget.onHoverChange?.call(true);
         },
         onExit: (_) {
           if (_hovered) setState(() => _hovered = false);
+          widget.onHoverChange?.call(false);
         },
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
@@ -409,6 +457,139 @@ class _CupoFocusableBoxState extends State<CupoFocusableBox> {
           child: widget.builder(context, _focused, _hovered),
         ),
       ),
+    );
+  }
+}
+
+/// Visual variants for [CupoTvActionButton].
+enum CupoTvActionButtonVariant {
+  primary,
+  secondary,
+  ghost,
+}
+
+/// High-contrast TV D-Pad / Desktop / Mobile action button backed by a single
+/// [CupoFocusableBox] focus stop. Renders a crisp white focus rim, outer glow,
+/// and subtle scale-up on TV focus while activating cleanly on tap, click, or
+/// TV Select/Enter/Space/GameButtonA.
+class CupoTvActionButton extends StatelessWidget {
+  const CupoTvActionButton({
+    super.key,
+    required this.label,
+    required this.onPressed,
+    this.icon,
+    this.variant = CupoTvActionButtonVariant.secondary,
+    this.focusNode,
+    this.autofocus = false,
+    this.ensureVisibleOnFocus = false,
+    this.onFocusChange,
+    this.padding = const EdgeInsets.symmetric(horizontal: 18, vertical: 11),
+  });
+
+  final String label;
+  final VoidCallback? onPressed;
+  final IconData? icon;
+  final CupoTvActionButtonVariant variant;
+  final FocusNode? focusNode;
+  final bool autofocus;
+  final bool ensureVisibleOnFocus;
+  final ValueChanged<bool>? onFocusChange;
+  final EdgeInsetsGeometry padding;
+
+  @override
+  Widget build(BuildContext context) {
+    return CupoFocusableBox(
+      focusNode: focusNode,
+      autofocus: autofocus,
+      canRequestFocus: onPressed != null,
+      skipTraversal: onPressed == null,
+      ensureVisibleOnFocus: ensureVisibleOnFocus,
+      onFocusChange: onFocusChange,
+      onTap: onPressed,
+      builder: (_, focused, hovered) {
+        final Color bgColor;
+        final Color borderColor;
+        final Color fgColor;
+
+        switch (variant) {
+          case CupoTvActionButtonVariant.primary:
+            bgColor = focused || hovered ? CupoColors.redHover : CupoColors.red;
+            borderColor = focused ? Colors.white : CupoColors.red;
+            fgColor = Colors.white;
+          case CupoTvActionButtonVariant.secondary:
+            bgColor = focused
+                ? Colors.white.withValues(alpha: 0.18)
+                : (hovered
+                    ? Colors.white.withValues(alpha: 0.10)
+                    : CupoColors.surfaceElevated);
+            borderColor = focused
+                ? Colors.white
+                : (hovered
+                    ? Colors.white.withValues(alpha: 0.45)
+                    : CupoColors.hairlineStrong);
+            fgColor = focused ? Colors.white : CupoColors.textPrimary;
+          case CupoTvActionButtonVariant.ghost:
+            bgColor = focused
+                ? Colors.white.withValues(alpha: 0.16)
+                : (hovered
+                    ? Colors.white.withValues(alpha: 0.08)
+                    : Colors.transparent);
+            borderColor = focused
+                ? Colors.white
+                : (hovered ? CupoColors.hairlineStrong : CupoColors.hairline);
+            fgColor = focused ? Colors.white : CupoColors.textSecondary;
+        }
+
+        return AnimatedScale(
+          scale: focused ? 1.04 : 1.0,
+          duration: const Duration(milliseconds: 130),
+          curve: Curves.easeOutCubic,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 140),
+            curve: Curves.easeOutCubic,
+            padding: padding,
+            decoration: BoxDecoration(
+              color: bgColor,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: borderColor,
+                width: focused ? 2.4 : 1.1,
+              ),
+              boxShadow: focused
+                  ? [
+                      BoxShadow(
+                        color: Colors.white.withValues(alpha: 0.34),
+                        blurRadius: 12,
+                        spreadRadius: 0.5,
+                      ),
+                    ]
+                  : const [],
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (icon != null) ...[
+                  Icon(icon, size: 18, color: fgColor),
+                  const SizedBox(width: 7),
+                ],
+                Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: fgColor,
+                    fontSize: 13.5,
+                    fontWeight: focused ||
+                            variant == CupoTvActionButtonVariant.primary
+                        ? FontWeight.w700
+                        : FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 }

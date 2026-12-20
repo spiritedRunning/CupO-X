@@ -1,7 +1,8 @@
 import 'dart:async';
 import 'dart:io' show File, Platform;
 
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart'
+    show debugPrint, kIsWeb, visibleForTesting;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
@@ -15,12 +16,15 @@ import '../../core/models/playback_models.dart' hide SubtitleTrack;
 import '../../core/models/vod_item.dart';
 import '../../core/player/dovi_p5_shader.dart';
 import '../../core/player/live_channel_navigator.dart';
+import '../../core/player/mpv_error_classifier.dart';
 import '../../core/player/player_aspect_mode.dart';
 import '../../core/player/player_device_controls.dart';
+import '../../core/player/stream_throttle_guard.dart';
 import '../../core/sources/cms_source_engine.dart';
 import '../../core/sources/source_manager.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
+import '../widgets/episode_picker_widgets.dart';
 import '../widgets/player_touch_gesture_layer.dart';
 import '../widgets/tv_focusable.dart';
 
@@ -37,11 +41,13 @@ class PlayerPage extends StatefulWidget {
     this.initialEpisodeIndex = 0,
     this.initialPositionMs = 0,
     this.onOpenCloudSettings,
+    @visibleForTesting this.testDisableNativePlayer = false,
   })  : liveGroups = const [],
         initialLiveGroupIndex = 0,
         initialLiveChannelIndex = 0,
         initialLiveLineIndex = 0,
-        liveSourceUrl = '';
+        liveSourceUrl = '',
+        testOnLiveOpen = null;
 
   const PlayerPage.live({
     super.key,
@@ -51,6 +57,8 @@ class PlayerPage extends StatefulWidget {
     this.initialLiveChannelIndex = 0,
     this.initialLiveLineIndex = 0,
     this.liveSourceUrl = '',
+    @visibleForTesting this.testDisableNativePlayer = false,
+    @visibleForTesting this.testOnLiveOpen,
   })  : vod = null,
         initialRouteIndex = 0,
         initialEpisodeIndex = 0,
@@ -63,6 +71,8 @@ class PlayerPage extends StatefulWidget {
   final int initialEpisodeIndex;
   final int initialPositionMs;
   final VoidCallback? onOpenCloudSettings;
+  final bool testDisableNativePlayer;
+  final Future<void> Function(String url)? testOnLiveOpen;
 
   final List<LiveGroup> liveGroups;
   final int initialLiveGroupIndex;
@@ -72,6 +82,31 @@ class PlayerPage extends StatefulWidget {
 
   bool get isLiveMode => vod == null;
 
+  @visibleForTesting
+  static void debugPlayback(
+    State<PlayerPage> state, {
+    Duration? position,
+    Duration? duration,
+    Duration? buffered,
+  }) {
+    final session = state as _PlayerPageState;
+    if (duration != null) {
+      session._duration = duration;
+      session._publishProgress();
+    }
+    if (buffered != null) session._onBuffer(buffered);
+    if (position != null) session._onPosition(position);
+  }
+
+  @visibleForTesting
+  static void debugProxyBuffering(State<PlayerPage> state, double speedBps) {
+    final session = state as _PlayerPageState;
+    session._isBuffering = true;
+    session._isProxyAccelerated = true;
+    session._proxySpeedBps = speedBps;
+    session._publishBufferStatus();
+  }
+
   @override
   State<PlayerPage> createState() => _PlayerPageState();
 }
@@ -79,11 +114,15 @@ class PlayerPage extends StatefulWidget {
 class _PlayerPageState extends State<PlayerPage> {
   static const List<double> _speedOptions = [0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
 
-  late final Player _player;
-  late final VideoController _videoController;
+  Player? _player;
+  VideoController? _videoController;
   final GlobalKey<VideoState> _videoKey = GlobalKey<VideoState>();
   final FocusNode _keyboardFocusNode = FocusNode(debugLabel: 'PlayerRoot');
   final FocusNode _osdAspectFocusNode = FocusNode(debugLabel: 'PlayerOsdAspect');
+  final FocusScopeNode _errorScopeNode =
+      FocusScopeNode(debugLabel: 'PlayerErrorScope');
+  final FocusNode _errorPrimaryFocusNode =
+      FocusNode(debugLabel: 'PlayerErrorPrimary');
 
   final List<StreamSubscription<dynamic>> _subs = [];
   Future<void>? _mpvTuningFuture;
@@ -113,16 +152,35 @@ class _PlayerPageState extends State<PlayerPage> {
   late int _liveChannelIndex;
   late int _liveLineIndex;
   bool _isLiveDrawerOpen = false;
+  bool _isModalSheetOpen = false;
+  bool _wasErrorVisible = false;
   final Set<int> _liveTriedLines = {};
 
   // Playback telemetry
-  bool _isPlaying = false;
+  final _playing = ValueNotifier(false);
+  bool get _isPlaying => _playing.value;
+  final _timeline = ValueNotifier((
+    position: Duration.zero,
+    duration: Duration.zero,
+    buffered: Duration.zero,
+    preview: null as double?,
+  ));
+  final _bufferStatus = ValueNotifier((false, ''));
+  final _telemetry = ValueNotifier((false, ''));
+  (String, int, int, int, int)? _lastSaved;
+
   bool _isBuffering = false;
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
   Duration _bufferedPosition = Duration.zero;
   double _bufferingPercent = 0.0;
   double _proxySpeedBps = 0.0;
+  int _proxyActiveWorkers = 0;
+  int _proxyEffectiveWorkers = 0;
+  int _proxyMaxWorkers = 0;
+  final AccountThrottleAutoSwitchGuard _throttleGuard =
+      AccountThrottleAutoSwitchGuard();
+  bool _hasAutoSwitchedThrottledStream = false;
   double _volume = 100.0;
   double _lastNonZeroVolume = 100.0;
   double _mobileSystemVolume = 0.8;
@@ -142,8 +200,19 @@ class _PlayerPageState extends State<PlayerPage> {
   String _resolvingHint = '正在解析播放地址...';
   String _qualityLabel = '';
   String _errorMessage = '';
+  final MpvStreamErrorSelfHealState _streamErrorSelfHeal =
+      MpvStreamErrorSelfHealState();
   bool _needsCloudAuth = false;
-  bool _showOsd = true;
+  bool _osdVisible = true;
+  bool get _showOsd => _osdVisible;
+  set _showOsd(bool visible) {
+    _osdVisible = visible;
+    if (visible) {
+      _publishProgress();
+      _publishBufferStatus();
+    }
+  }
+
   bool _osdChildFocused = false;
   String _centerHudHint = '';
 
@@ -191,24 +260,27 @@ class _PlayerPageState extends State<PlayerPage> {
     _liveChannelIndex = widget.initialLiveChannelIndex;
     _liveLineIndex = widget.initialLiveLineIndex;
 
-    _player = Player(
-      configuration: const PlayerConfiguration(
-        bufferSize: 64 * 1024 * 1024,
-      ),
-    );
-    _videoController = VideoController(
-      _player,
-      configuration: VideoControllerConfiguration(
-        enableHardwareAcceleration: storage.hardwareDecode,
-      ),
-    );
-    _mpvTuningFuture = _configureNativeMpv(
-      hardwareDecode: storage.hardwareDecode,
-    );
+    if (!widget.testDisableNativePlayer) {
+      final player = Player(
+        configuration: const PlayerConfiguration(
+          bufferSize: 64 * 1024 * 1024,
+        ),
+      );
+      _player = player;
+      _videoController = VideoController(
+        player,
+        configuration: VideoControllerConfiguration(
+          enableHardwareAcceleration: storage.hardwareDecode,
+        ),
+      );
+      _mpvTuningFuture = _configureNativeMpv(
+        hardwareDecode: storage.hardwareDecode,
+      );
 
-    _bindPlayerStreams();
-    if (_isApple) {
-      _nativeEdrChannel.setMethodCallHandler(_handleNativeEdrMethodCall);
+      _bindPlayerStreams();
+      if (_isApple) {
+        _nativeEdrChannel.setMethodCallHandler(_handleNativeEdrMethodCall);
+      }
     }
     if (_isMobile) {
       _deviceControls.setSystemVolumeChangedHandler(_onMobileSystemVolumeChanged);
@@ -226,15 +298,10 @@ class _PlayerPageState extends State<PlayerPage> {
     _enterImmersiveIfMobile();
     _syncDesktopFullscreenState();
 
-    _statsTimer = Timer.periodic(
-      const Duration(milliseconds: 500),
-      (_) => _pollProxyTelemetry(),
-    );
-
     if (!widget.isLiveMode) {
       _progressSaveTimer = Timer.periodic(
         const Duration(seconds: 10),
-        (_) => _persistWatchProgress(),
+        (_) => _persistWatchProgress(periodic: true),
       );
     }
 
@@ -244,7 +311,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Future<void> _configureNativeMpv({required bool hardwareDecode}) async {
     try {
-      final platform = _player.platform;
+      final platform = _player?.platform;
       if (platform is! NativePlayer) return;
 
       final hwdec = hardwareDecode ? 'auto-safe' : 'no';
@@ -255,6 +322,7 @@ class _PlayerPageState extends State<PlayerPage> {
         'demuxer-max-bytes': '134217728',
         'demuxer-max-back-bytes': '33554432',
         'demuxer-readahead-secs': '60',
+        'stream-buffer-size': '2097152',
         'network-timeout': '20',
         'stream-lavf-o':
             'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5',
@@ -280,12 +348,7 @@ class _PlayerPageState extends State<PlayerPage> {
   void _pollProxyTelemetry() {
     if (!mounted) return;
     final token = _activeProxyToken;
-    if (token == null || token.isEmpty) {
-      if (_proxySpeedBps != 0) {
-        setState(() => _proxySpeedBps = 0);
-      }
-      return;
-    }
+    if (token == null || token.isEmpty) return;
     final stats = widget.sourceManager.panResolver.getProxyStats(token);
     var metadataChanged = false;
     if (stats.doviProfile != null && stats.doviProfile != _doviContainerProfile) {
@@ -300,19 +363,110 @@ class _PlayerPageState extends State<PlayerPage> {
       _scheduleDoviSync();
     }
     final nextSpeed = stats.bytesPerSecond;
+    final nextActive = stats.activeWorkers;
+    final nextEffective = stats.effectiveConcurrency;
+    final nextMax = stats.maxConcurrency;
+    final workersChanged = nextActive != _proxyActiveWorkers ||
+        nextEffective != _proxyEffectiveWorkers ||
+        nextMax != _proxyMaxWorkers;
     final shouldRefreshUi = _isBuffering || _showOsd;
-    if (shouldRefreshUi && (nextSpeed - _proxySpeedBps).abs() >= 1024) {
-      setState(() => _proxySpeedBps = nextSpeed);
-    } else if (nextSpeed == 0 && _proxySpeedBps != 0) {
-      setState(() => _proxySpeedBps = 0);
+    if ((shouldRefreshUi &&
+            ((nextSpeed - _proxySpeedBps).abs() >= 1024 || workersChanged)) ||
+        (nextSpeed == 0 && _proxySpeedBps != 0)) {
+      _proxySpeedBps = nextSpeed;
+      _proxyActiveWorkers = nextActive;
+      _proxyEffectiveWorkers = nextEffective;
+      _proxyMaxWorkers = nextMax;
+      _publishBufferStatus();
     }
+
+    // Account-level UID global bucket hard-throttle guard:
+    // Uses a 12s sliding cumulative window (triggering at >= 6s cumulative
+    // throttling, including `speed == 0` full stalls) so intermittent
+    // buffer -> play 1s -> buffer loops still smoothly auto-switch to the
+    // highest available cloud-transcoded rate-limit-free variant.
+    _checkAccountThrottleAutoSwitch(
+      speedBps: nextSpeed,
+      activeWorkers: nextActive,
+    );
   }
 
-  Future<void> _releaseActiveProxy() async {
+  void _checkAccountThrottleAutoSwitch({
+    required double speedBps,
+    required int activeWorkers,
+  }) {
+    if (widget.isLiveMode ||
+        _isResolving ||
+        !_isProxyAccelerated ||
+        _hasAutoSwitchedThrottledStream ||
+        _variants.length <= 1) {
+      _throttleGuard.reset();
+      return;
+    }
+    if (!AccountThrottleAutoSwitchGuard.shouldSamplePlayback(
+      isPlaying: _isPlaying,
+      isDraggingSlider: _isDraggingSlider,
+      hasError: _errorMessage.isNotEmpty,
+      isResolving: _isResolving,
+    )) {
+      return;
+    }
+    final currentVariant =
+        (_selectedVariantIndex >= 0 && _selectedVariantIndex < _variants.length)
+            ? _variants[_selectedVariantIndex]
+            : null;
+    if (currentVariant == null ||
+        AccountThrottleAutoSwitchGuard.isTranscodedVariant(currentVariant)) {
+      _throttleGuard.reset();
+      return;
+    }
+    final Duration? bufferedAhead = _duration.inMilliseconds > 0
+        ? (_bufferedPosition > _position
+            ? _bufferedPosition - _position
+            : Duration.zero)
+        : null;
+    final triggered = _throttleGuard.recordSample(
+      isBuffering: _isBuffering,
+      speedBps: speedBps,
+      activeWorkers: activeWorkers,
+      bufferedAhead: bufferedAhead,
+    );
+    if (!triggered) return;
+
+    final fallbackIdx =
+        AccountThrottleAutoSwitchGuard.findTranscodedFallbackIndex(
+      _variants,
+      currentIndex: _selectedVariantIndex,
+    );
+    if (fallbackIdx == null) {
+      _throttleGuard.reset();
+      return;
+    }
+    _hasAutoSwitchedThrottledStream = true;
+    _throttleGuard.reset();
+    final target = _variants[fallbackIdx];
+    _showHudHint('检测到账号原画限速，已自动切换至免限速 ${target.label}');
+    unawaited(
+      _openVariantAt(
+        fallbackIdx,
+        preservePosition: true,
+        isAutoFallback: true,
+      ),
+    );
+  }
+
+  Future<void> _releaseActiveProxy({bool notify = true}) async {
+    _statsTimer?.cancel();
+    _statsTimer = null;
     final token = _activeProxyToken;
     _activeProxyToken = null;
     _isProxyAccelerated = false;
     _proxySpeedBps = 0;
+    _proxyActiveWorkers = 0;
+    _proxyEffectiveWorkers = 0;
+    _proxyMaxWorkers = 0;
+    _throttleGuard.reset();
+    if (notify) _publishBufferStatus();
     _doviContainer = null;
     _doviContainerProfile = null;
     if (token != null && token.isNotEmpty) {
@@ -320,74 +474,119 @@ class _PlayerPageState extends State<PlayerPage> {
     }
   }
 
+  void _publishProgress() {
+    if (!_showOsd || widget.isLiveMode) return;
+    _timeline.value = (
+      position: _position,
+      duration: _duration,
+      buffered: _bufferedPosition,
+      preview: _isDraggingSlider ? _dragSliderMs : null,
+    );
+    _publishTelemetry();
+  }
+
+  void _publishTelemetry() {
+    if (_showOsd) _telemetry.value = (_isBuffering, _topTelemetryLabel);
+  }
+
+  void _publishBufferStatus() {
+    _bufferStatus.value =
+        (_isBuffering, _isBuffering ? _bufferingStatusLabel : '');
+    _publishTelemetry();
+  }
+
+  void _onBuffer(Duration buffered) {
+    _bufferedPosition = buffered;
+    _publishProgress();
+  }
+
+  void _onPosition(Duration pos) {
+    _position = pos;
+    if (pos.inMilliseconds > 500) {
+      _hasReceivedValidPlayback = true;
+      _liveConnectWatchdog?.cancel();
+    }
+    final shouldAutoClearError = _streamErrorSelfHeal.onPlaybackPosition(
+      errorMessage: _errorMessage,
+      isPlaying: _isPlaying,
+      isBuffering: _isBuffering,
+      position: pos,
+    );
+    if (shouldAutoClearError) {
+      debugPrint(
+        '[PlayerPage] Auto-cleared mpv stream error after playback '
+        'advanced to ${pos.inMilliseconds}ms: $_errorMessage',
+      );
+      setState(() => _errorMessage = '');
+    }
+    _publishProgress();
+  }
+
   void _bindPlayerStreams() {
+    final player = _player;
+    if (player == null) return;
     _subs.add(
-      _player.stream.playing.listen((playing) {
+      player.stream.playing.listen((playing) {
         if (!mounted || _isNativeEdrActive) return;
-        setState(() => _isPlaying = playing);
+        _playing.value = playing;
       }),
     );
     _subs.add(
-      _player.stream.buffering.listen((buffering) {
+      player.stream.buffering.listen((buffering) {
         if (!mounted || _isNativeEdrActive) return;
-        setState(() => _isBuffering = buffering);
+        _isBuffering = buffering;
+        _publishBufferStatus();
       }),
     );
     _subs.add(
-      _player.stream.buffer.listen((buf) {
+      player.stream.buffer.listen((buf) {
         if (!mounted || _isNativeEdrActive) return;
-        if ((buf.inSeconds - _bufferedPosition.inSeconds).abs() >= 1 ||
-            buf == Duration.zero) {
-          setState(() => _bufferedPosition = buf);
-        }
+        _onBuffer(buf);
       }),
     );
     _subs.add(
-      _player.stream.bufferingPercentage.listen((pct) {
+      player.stream.bufferingPercentage.listen((pct) {
         if (!mounted || _isNativeEdrActive) return;
         if ((pct - _bufferingPercent).abs() >= 2 || pct >= 99) {
-          setState(() => _bufferingPercent = pct);
+          _bufferingPercent = pct;
+          _publishBufferStatus();
         }
       }),
     );
     _subs.add(
-      _player.stream.position.listen((pos) {
+      player.stream.position.listen((pos) {
         if (!mounted || _isNativeEdrActive) return;
-        if (pos.inMilliseconds > 500) {
-          _hasReceivedValidPlayback = true;
-          _liveConnectWatchdog?.cancel();
-        }
-        if (!_isDraggingSlider) {
-          setState(() => _position = pos);
-        }
+        _onPosition(pos);
       }),
     );
     _subs.add(
-      _player.stream.duration.listen((dur) {
+      player.stream.duration.listen((dur) {
         if (!mounted || _isNativeEdrActive) return;
         if (dur.inMilliseconds > 0) {
           _hasReceivedValidPlayback = true;
         }
-        setState(() => _duration = dur);
+        _duration = dur;
+        _publishProgress();
         if (_pendingSeekMs > 0 && dur.inMilliseconds > 0) {
           final seekMs = _pendingSeekMs;
           _pendingSeekMs = 0;
           if (seekMs > 2000 && seekMs < dur.inMilliseconds - 3000) {
             final target = Duration(milliseconds: seekMs);
-            _player.seek(target);
+            _streamErrorSelfHeal.reanchor(target);
+            player.seek(target);
             _showHudHint('已续播至 ${formatPlaybackTime(target.inMilliseconds)}');
           }
         }
       }),
     );
     _subs.add(
-      _player.stream.volume.listen((vol) {
+      player.stream.volume.listen((vol) {
         if (!mounted || _isNativeEdrActive) return;
         setState(() => _volume = vol);
       }),
     );
     _subs.add(
-      _player.stream.completed.listen((completed) {
+      player.stream.completed.listen((completed) {
         if (!mounted || _isNativeEdrActive || !completed || widget.isLiveMode) {
           return;
         }
@@ -397,7 +596,7 @@ class _PlayerPageState extends State<PlayerPage> {
       }),
     );
     _subs.add(
-      _player.stream.videoParams.listen((vp) {
+      player.stream.videoParams.listen((vp) {
         if (!mounted) return;
         if (widget.isLiveMode && (vp.w ?? 0) > 0 && (vp.h ?? 0) > 0) {
           _hasReceivedValidPlayback = true;
@@ -413,13 +612,18 @@ class _PlayerPageState extends State<PlayerPage> {
       }),
     );
     _subs.add(
-      _player.stream.error.listen((err) {
+      player.stream.error.listen((err) {
         if (!mounted || err.trim().isEmpty) return;
+        if (MpvErrorClassifier.isNonFatalHardwareDecodeNoise(err)) {
+          debugPrint('[PlayerPage] Ignored non-fatal mpv hwdec log: $err');
+          return;
+        }
         if (_tryAutoFallbackOnError(err)) {
           return;
         }
         setState(() {
           _errorMessage = '播放异常：$err';
+          _streamErrorSelfHeal.recordStreamError(_position);
           _showOsd = true;
         });
       }),
@@ -478,16 +682,12 @@ class _PlayerPageState extends State<PlayerPage> {
       _nativeEdrTimeoutTimer?.cancel();
     }
 
-    setState(() {
-      _isPlaying = playing;
-      _isBuffering = buffering;
-      if (!_isDraggingSlider && posMs >= 0) {
-        _position = Duration(milliseconds: posMs);
-      }
-      if (durMs > 0) {
-        _duration = Duration(milliseconds: durMs);
-      }
-    });
+    _playing.value = playing;
+    _isBuffering = buffering;
+    if (posMs >= 0) _position = Duration(milliseconds: posMs);
+    if (durMs > 0) _duration = Duration(milliseconds: durMs);
+    _publishProgress();
+    _publishBufferStatus();
 
     if (completed && !widget.isLiveMode && _hasNextEpisode) {
       _playEpisode(_episodeIndex + 1, seekMs: 0);
@@ -525,7 +725,7 @@ class _PlayerPageState extends State<PlayerPage> {
     if (streamUrl.isEmpty) return;
 
     try {
-      await _player.pause();
+      await _player?.pause();
     } catch (_) {}
 
     _hasReceivedValidPlayback = false;
@@ -534,6 +734,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _isNativeEdrActive = true;
       _activeDoviEngine = ActiveDoviEngine.nativeAppleEdr;
       _isBuffering = true;
+      _publishBufferStatus();
     });
 
     final token = _activeProxyToken;
@@ -577,9 +778,10 @@ class _PlayerPageState extends State<PlayerPage> {
     _pendingSeekMs = resumeMs > 1500 ? resumeMs : 0;
     final url = _activeStreamUrl;
     if (url != null && url.isNotEmpty) {
+      _streamErrorSelfHeal.clear();
       await _mpvTuningFuture;
       if (!mounted) return;
-      await _player.open(
+      await _player?.open(
         Media(
           url,
           httpHeaders:
@@ -587,8 +789,8 @@ class _PlayerPageState extends State<PlayerPage> {
         ),
       );
       if (!mounted) return;
-      await _player.setRate(_speed);
-      await _player.setVolume(_volume);
+      await _player?.setRate(_speed);
+      await _player?.setVolume(_volume);
       await _applyAspectToUnderlyingEngines(_aspectSpec);
       _syncVideoViewAspectParameters(_aspectSpec);
     }
@@ -627,9 +829,10 @@ class _PlayerPageState extends State<PlayerPage> {
       _pendingSeekMs = resumeMs > 1500 ? resumeMs : 0;
       final url = _activeStreamUrl;
       if (url != null && url.isNotEmpty) {
+        _streamErrorSelfHeal.clear();
         await _mpvTuningFuture;
         if (!mounted) return;
-        await _player.open(
+        await _player?.open(
           Media(
             url,
             httpHeaders:
@@ -637,14 +840,14 @@ class _PlayerPageState extends State<PlayerPage> {
           ),
         );
         if (!mounted) return;
-        await _player.setRate(_speed);
-        await _player.setVolume(_volume);
+        await _player?.setRate(_speed);
+        await _player?.setVolume(_volume);
         await _applyAspectToUnderlyingEngines(_aspectSpec);
         _syncVideoViewAspectParameters(_aspectSpec);
       }
     }
 
-    final platform = _player.platform;
+    final platform = _player?.platform;
     if (platform is! NativePlayer) return;
 
     final shouldEnableShader = targetEngine == ActiveDoviEngine.mpvGpuShader;
@@ -771,7 +974,7 @@ class _PlayerPageState extends State<PlayerPage> {
       } catch (_) {}
       return;
     }
-    await _player.playOrPause();
+    await _player?.playOrPause();
   }
 
   Future<void> _seekToPosition(Duration target) async {
@@ -784,7 +987,8 @@ class _PlayerPageState extends State<PlayerPage> {
       } catch (_) {}
       return;
     }
-    await _player.seek(target);
+    _streamErrorSelfHeal.reanchor(target);
+    await _player?.seek(target);
   }
 
   Future<void> _setPlaybackRate(double rate) async {
@@ -795,7 +999,7 @@ class _PlayerPageState extends State<PlayerPage> {
       } catch (_) {}
       return;
     }
-    await _player.setRate(rate);
+    await _player?.setRate(rate);
   }
 
   Future<void> _setPlaybackVolume(double v) async {
@@ -807,7 +1011,7 @@ class _PlayerPageState extends State<PlayerPage> {
       } catch (_) {}
       return;
     }
-    await _player.setVolume(clamped);
+    await _player?.setVolume(clamped);
   }
 
   /// Automatic resilience on startup / format errors:
@@ -819,6 +1023,10 @@ class _PlayerPageState extends State<PlayerPage> {
   ///   2. If direct playback also fails and a fallback quality variant exists
   ///      (e.g. `4K 流畅` / `2K` / `超清` HLS), switch automatically with a light HUD hint.
   bool _tryAutoFallbackOnError(String err, {bool fromOpenCatch = false}) {
+    if (!fromOpenCatch &&
+        MpvErrorClassifier.isNonFatalHardwareDecodeNoise(err)) {
+      return false;
+    }
     if (widget.isLiveMode) {
       // Ignore asynchronous duplicate mpv errors while actively switching
       // live lines or channels so a stale error never kills the new line.
@@ -834,6 +1042,7 @@ class _PlayerPageState extends State<PlayerPage> {
       );
       if (nextIdx == null) return false;
       _liveConnectWatchdog?.cancel();
+      _streamErrorSelfHeal.clear();
       setState(() {
         _liveLineIndex = nextIdx;
         _errorMessage = '';
@@ -844,19 +1053,63 @@ class _PlayerPageState extends State<PlayerPage> {
     }
     if (_isResolving || _variants.isEmpty) return false;
     final lower = err.toLowerCase();
-    final isFormatOrStartupFailure =
+    // Strict fatal startup/format failure check: NEVER silently bypass
+    // LocalStreamProxy to single-connection direct mode on transient/non-fatal
+    // mpv messages (e.g. subtitle/audio track warnings before first frame).
+    final isFatalOpenOrFormatError =
         lower.contains('failed to recognize file format') ||
             lower.contains('could not open') ||
             lower.contains('error loading') ||
-            !_hasReceivedValidPlayback;
-    if (!isFormatOrStartupFailure) return false;
+            lower.contains('loading failed') ||
+            lower.contains('unable to open') ||
+            lower.contains('connection refused') ||
+            lower.contains('http error 4') ||
+            lower.contains('http error 5');
+    if (!isFatalOpenOrFormatError) return false;
 
-    // Stage 1: silently bypass LocalStreamProxy and retry direct upstream once.
+    // Priority rate-limit guard: if an original download stream hits HTTP
+    // 429/403 risk-control/throttling and a rate-limit-free transcoded variant
+    // is available, switch directly to the transcoded stream instead of
+    // downgrading to single-connection direct original playback!
+    final currentVariant =
+        (_selectedVariantIndex >= 0 && _selectedVariantIndex < _variants.length)
+            ? _variants[_selectedVariantIndex]
+            : null;
+    if (AccountThrottleAutoSwitchGuard.isRateLimitError(err) &&
+        currentVariant != null &&
+        !AccountThrottleAutoSwitchGuard.isTranscodedVariant(currentVariant) &&
+        _autoFallbackStep < 2) {
+      final transcodedIdx =
+          AccountThrottleAutoSwitchGuard.findTranscodedFallbackIndex(
+        _variants,
+        currentIndex: _selectedVariantIndex,
+      );
+      if (transcodedIdx != null) {
+        _autoFallbackStep = 2;
+        _hasAutoSwitchedThrottledStream = true;
+        _throttleGuard.reset();
+        final target = _variants[transcodedIdx];
+        _showHudHint('原画通道触发网盘限流，已自动切换至免限速 ${target.label}');
+        unawaited(
+          _openVariantAt(
+            transcodedIdx,
+            preservePosition: _position.inMilliseconds > 2000,
+            forceBypassProxy: false,
+            isAutoFallback: true,
+          ),
+        );
+        return true;
+      }
+    }
+
+    // Stage 1: bypass LocalStreamProxy only on confirmed fatal open/format errors
+    // (never silently) so cloud streams stay multi-connection accelerated.
     if (_isProxyAccelerated &&
         !_retriedDirectWithoutProxy &&
         _autoFallbackStep == 0) {
       _retriedDirectWithoutProxy = true;
       _autoFallbackStep = 1;
+      _showHudHint('代理兼容重试（单路直连）...');
       unawaited(
         _openVariantAt(
           _selectedVariantIndex,
@@ -870,18 +1123,26 @@ class _PlayerPageState extends State<PlayerPage> {
 
     // Stage 2: switch to next available transcoded/alternate quality variant.
     if (_autoFallbackStep < 2) {
-      final nextIdx = _selectedVariantIndex + 1;
-      if (nextIdx < _variants.length) {
+      final nextIdx =
+          AccountThrottleAutoSwitchGuard.findTranscodedFallbackIndex(
+                _variants,
+                currentIndex: _selectedVariantIndex,
+              ) ??
+              (_selectedVariantIndex + 1 < _variants.length
+                  ? _selectedVariantIndex + 1
+                  : null);
+      if (nextIdx != null && nextIdx < _variants.length) {
         _autoFallbackStep = 2;
         final nextVariant = _variants[nextIdx];
-        final keepProxyForHls =
-            nextVariant.useLocalProxy && LocalStreamProxy.isPlaylistUrl(nextVariant.url);
+        final keepProxyForTranscoded = nextVariant.useLocalProxy &&
+            (LocalStreamProxy.isPlaylistUrl(nextVariant.url) ||
+                nextVariant.isTranscoded);
         _showHudHint('原画格式兼容异常，已自动切换流畅线路');
         unawaited(
           _openVariantAt(
             nextIdx,
             preservePosition: false,
-            forceBypassProxy: !keepProxyForHls,
+            forceBypassProxy: !keepProxyForTranscoded,
             isAutoFallback: true,
           ),
         );
@@ -971,7 +1232,6 @@ class _PlayerPageState extends State<PlayerPage> {
     _progressSaveTimer?.cancel();
     _hudHintTimer?.cancel();
     _mobileVolumeBarTimer?.cancel();
-    _statsTimer?.cancel();
     _liveConnectWatchdog?.cancel();
     _liveZapDebouncer.cancel();
     _nativeEdrTimeoutTimer?.cancel();
@@ -983,11 +1243,17 @@ class _PlayerPageState extends State<PlayerPage> {
     if (_isMobile) {
       _deviceControls.setSystemVolumeChangedHandler(null);
     }
-    unawaited(_releaseActiveProxy());
+    unawaited(_releaseActiveProxy(notify: false));
     for (final sub in _subs) {
       sub.cancel();
     }
     _subs.clear();
+    _timeline.dispose();
+    _bufferStatus.dispose();
+    _telemetry.dispose();
+    _playing.dispose();
+    _errorPrimaryFocusNode.dispose();
+    _errorScopeNode.dispose();
     _osdAspectFocusNode.dispose();
     _keyboardFocusNode.dispose();
     _restoreMobileOrientation();
@@ -1008,7 +1274,7 @@ class _PlayerPageState extends State<PlayerPage> {
         // Ignore on exit.
       }
     }
-    _player.dispose();
+    _player?.dispose();
     super.dispose();
   }
 
@@ -1064,6 +1330,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final seq = ++_loadSeq;
     final ep = _currentEpisode;
     if (ep == null) {
+      _streamErrorSelfHeal.clear();
       setState(() {
         _isResolving = false;
         _errorMessage = '当前线路暂无可播放剧集';
@@ -1071,6 +1338,7 @@ class _PlayerPageState extends State<PlayerPage> {
       return;
     }
 
+    _streamErrorSelfHeal.clear();
     setState(() {
       _isResolving = true;
       _errorMessage = '';
@@ -1082,6 +1350,8 @@ class _PlayerPageState extends State<PlayerPage> {
       _autoFallbackStep = 0;
       _bufferedPosition = Duration.zero;
       _bufferingPercent = 0;
+      _publishProgress();
+      _publishBufferStatus();
       _resolvingHint = ep.panProvider == 'baidu'
           ? '正在解析百度网盘 (会员原画 / 1080P 免限速)...'
           : (ep.isPanLink ? '正在解析 4K 原画直链...' : '正在加载视频流...');
@@ -1093,7 +1363,11 @@ class _PlayerPageState extends State<PlayerPage> {
     await _releaseActiveProxy();
 
     try {
-      final stream = await widget.sourceManager.resolveEpisodeStream(ep);
+      final stream = await widget.sourceManager.resolveEpisodeStream(
+        ep,
+        siteKey: widget.vod?.siteKey,
+        playFlag: _currentSource?.name,
+      );
       if (!mounted || seq != _loadSeq) return;
 
       final variants = stream.variants.isNotEmpty
@@ -1107,8 +1381,11 @@ class _PlayerPageState extends State<PlayerPage> {
                 headers: stream.headers,
                 useLocalProxy: stream.useLocalProxy,
                 mirrorUrls: stream.mirrorUrls,
+                isVip: stream.isVip,
               ),
             ];
+      _hasAutoSwitchedThrottledStream = false;
+      _throttleGuard.reset();
 
       setState(() {
         _variants = variants;
@@ -1122,6 +1399,7 @@ class _PlayerPageState extends State<PlayerPage> {
       );
     } on PanAuthRequiredException catch (e) {
       if (!mounted || seq != _loadSeq) return;
+      _streamErrorSelfHeal.clear();
       setState(() {
         _isResolving = false;
         _needsCloudAuth = true;
@@ -1136,6 +1414,7 @@ class _PlayerPageState extends State<PlayerPage> {
         'baidu' => '百度网盘',
         _ => '视频源',
       };
+      _streamErrorSelfHeal.clear();
       setState(() {
         _isResolving = false;
         _errorMessage = PanResolver.formatErrorMessage(
@@ -1156,6 +1435,7 @@ class _PlayerPageState extends State<PlayerPage> {
   }) async {
     if (index < 0 || index >= _variants.length) return;
     final activeSeq = seq ?? ++_loadSeq;
+    _statsTimer?.cancel();
     final variant = _variants[index];
 
     if (!isAutoFallback) {
@@ -1174,24 +1454,33 @@ class _PlayerPageState extends State<PlayerPage> {
     _mpvHwPixelFormat = null;
     _appliedDoviShaderKey = null;
     await _disposeNativeEdrPlayer();
+    if (!mounted || activeSeq != _loadSeq) return;
 
     if (preservePosition && _position.inMilliseconds > 2000) {
       _pendingSeekMs = _position.inMilliseconds;
     }
 
     final shouldUseProxy = variant.useLocalProxy && !forceBypassProxy;
+    final proxy = widget.sourceManager.panResolver.streamProxy;
 
+    _streamErrorSelfHeal.clear();
     setState(() {
       _selectedVariantIndex = index;
       _isResolving = true;
       _errorMessage = '';
       _bufferedPosition = Duration.zero;
       _bufferingPercent = 0;
+      _publishProgress();
+      _publishBufferStatus();
       _activeDoviEngine = ActiveDoviEngine.none;
       _resolvingHint = shouldUseProxy
-          ? (variant.mirrorUrls.length > 1
-              ? '正在启动 16 路多节点极速缓冲 (${variant.label})...'
-              : '正在启动 8 路并发缓冲 (${variant.label})...')
+          ? (LocalStreamProxy.isPlaylistUrl(variant.url)
+              ? '正在启动 ${proxy.hlsPrefetchCount} 路并发 HLS 预取缓冲 (${variant.label})...'
+              : (variant.isVip == false
+                  ? '正在启动 ${proxy.effectiveNonVipConcurrencyFor(variant.url)} 路非会员并发加速 (${variant.label})...'
+                  : (variant.mirrorUrls.length > 1
+                      ? '正在启动 ${proxy.multiMirrorConcurrency} 路多节点极速缓冲 (${variant.label})...'
+                      : '正在启动 ${proxy.maxConcurrency} 路并发缓冲 (${variant.label})...')))
           : (isAutoFallback
               ? '正在自动兼容重连 (${variant.label})...'
               : '正在切换至 ${variant.label}...');
@@ -1213,6 +1502,7 @@ class _PlayerPageState extends State<PlayerPage> {
       useLocalProxy: shouldUseProxy,
       fileName: epFileName,
       mirrorUrls: variant.mirrorUrls,
+      isVip: variant.isVip,
     );
 
     if (!mounted || activeSeq != _loadSeq) {
@@ -1222,6 +1512,12 @@ class _PlayerPageState extends State<PlayerPage> {
     }
 
     _activeProxyToken = prepared.proxyToken;
+    if (_activeProxyToken?.isNotEmpty == true) {
+      _statsTimer = Timer.periodic(
+        const Duration(milliseconds: 500),
+        (_) => _pollProxyTelemetry(),
+      );
+    }
     _isProxyAccelerated = prepared.isProxied;
     _activeStreamUrl = prepared.url;
     _activeStreamHeaders = prepared.headers;
@@ -1240,6 +1536,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
     setState(() {
       _isResolving = false;
+      _publishBufferStatus();
       _qualityLabel =
           prepared.qualityLabel.isNotEmpty ? prepared.qualityLabel : '直链';
     });
@@ -1263,16 +1560,19 @@ class _PlayerPageState extends State<PlayerPage> {
     await _mpvTuningFuture;
     if (!mounted || activeSeq != _loadSeq) return;
 
-    await _player.open(
-      Media(
-        prepared.url,
-        httpHeaders: prepared.headers.isNotEmpty ? prepared.headers : null,
-      ),
-    );
-    if (!mounted || activeSeq != _loadSeq) return;
-    _scheduleDoviSync();
-    await _player.setRate(_speed);
-    if (!mounted || activeSeq != _loadSeq) return;
+    final player = _player;
+    if (player != null) {
+      await player.open(
+        Media(
+          prepared.url,
+          httpHeaders: prepared.headers.isNotEmpty ? prepared.headers : null,
+        ),
+      );
+      if (!mounted || activeSeq != _loadSeq) return;
+      _scheduleDoviSync();
+      await player.setRate(_speed);
+      if (!mounted || activeSeq != _loadSeq) return;
+    }
     if (preservePosition) {
       _showHudHint('已切换至 ${variant.label}');
     }
@@ -1311,6 +1611,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _liveConnectWatchdog?.cancel();
     final ch = _currentLiveChannel;
     if (ch == null || ch.urls.isEmpty) {
+      _streamErrorSelfHeal.clear();
       setState(() {
         _isResolving = false;
         _errorMessage = '该频道暂无可用直播线路';
@@ -1339,6 +1640,7 @@ class _PlayerPageState extends State<PlayerPage> {
         ),
       );
     }
+    _streamErrorSelfHeal.clear();
     setState(() {
       _isResolving = true;
       _errorMessage = '';
@@ -1352,14 +1654,20 @@ class _PlayerPageState extends State<PlayerPage> {
     try {
       await _mpvTuningFuture;
       if (!mounted || seq != _loadSeq) return;
-      await _player.open(
-        Media(
-          url,
-          httpHeaders: lineHeaders.isNotEmpty ? lineHeaders : null,
-        ),
-      );
+      final testOpen = widget.testOnLiveOpen;
+      if (widget.testDisableNativePlayer && testOpen != null) {
+        await testOpen(url);
+      } else {
+        await _player?.open(
+          Media(
+            url,
+            httpHeaders: lineHeaders.isNotEmpty ? lineHeaders : null,
+          ),
+        );
+      }
       if (!mounted || seq != _loadSeq) return;
       setState(() => _isResolving = false);
+      _publishBufferStatus();
       _scheduleOsdAutoHide();
 
       // Multi-line startup timeout watchdog: if a dead backup URL hangs without
@@ -1377,6 +1685,7 @@ class _PlayerPageState extends State<PlayerPage> {
       if (_tryAutoFallbackOnError(e.toString(), fromOpenCatch: true)) {
         return;
       }
+      _streamErrorSelfHeal.clear();
       setState(() {
         _isResolving = false;
         _errorMessage = '直播流连接失败：$e';
@@ -1392,6 +1701,7 @@ class _PlayerPageState extends State<PlayerPage> {
       return;
     }
     final nextIdx = (_liveLineIndex + 1) % ch.urls.length;
+    _streamErrorSelfHeal.clear();
     setState(() {
       _liveLineIndex = nextIdx;
       _errorMessage = '';
@@ -1409,6 +1719,7 @@ class _PlayerPageState extends State<PlayerPage> {
       delta: 1,
     );
     if (next == null) return;
+    _streamErrorSelfHeal.clear();
     setState(() {
       _liveGroupIndex = next.groupIndex;
       _liveChannelIndex = next.channelIndex;
@@ -1433,7 +1744,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _loadCurrentMedia();
   }
 
-  void _persistWatchProgress() {
+  Future<void> _persistWatchProgress({bool periodic = false}) async {
     final vod = widget.vod;
     final ep = _currentEpisode;
     if (vod == null || ep == null) return;
@@ -1447,7 +1758,9 @@ class _PlayerPageState extends State<PlayerPage> {
     }
     final posMs = _position.inMilliseconds;
     final durMs = _duration.inMilliseconds;
-    widget.sourceManager.storage.upsertWatchHistory(
+    final progress = (vod.vodKey, _routeIndex, _episodeIndex, posMs, durMs);
+    if (periodic && !_isPlaying && progress == _lastSaved) return;
+    await widget.sourceManager.storage.upsertWatchHistory(
       WatchHistoryItem(
         vodKey: vod.vodKey,
         siteKey: vod.siteKey,
@@ -1463,6 +1776,7 @@ class _PlayerPageState extends State<PlayerPage> {
         updatedAt: DateTime.now().millisecondsSinceEpoch,
       ),
     );
+    _lastSaved = progress;
   }
 
   // ---------------------------------------------------------------------------
@@ -1709,6 +2023,7 @@ class _PlayerPageState extends State<PlayerPage> {
     // cross-talk into the newly selected channel.
     _liveConnectWatchdog?.cancel();
     _loadSeq++;
+    _streamErrorSelfHeal.clear();
     setState(() {
       _liveGroupIndex = next.groupIndex;
       _liveChannelIndex = next.channelIndex;
@@ -1722,9 +2037,122 @@ class _PlayerPageState extends State<PlayerPage> {
     });
   }
 
+  void _focusErrorPrimaryButton() {
+    if (!mounted || _errorMessage.isEmpty) return;
+    if (_isModalSheetOpen || _isLiveDrawerOpen) return;
+    if (_errorPrimaryFocusNode.canRequestFocus) {
+      _errorPrimaryFocusNode.requestFocus();
+    } else if (_errorScopeNode.canRequestFocus) {
+      _errorScopeNode.requestFocus();
+    }
+  }
+
+  void _restorePlayerRootFocus() {
+    if (!mounted || _errorMessage.isNotEmpty) return;
+    if (_isModalSheetOpen || _isLiveDrawerOpen) return;
+    if (_keyboardFocusNode.canRequestFocus) {
+      _keyboardFocusNode.requestFocus();
+    }
+  }
+
+  void _restoreFocusAfterModalClosed() {
+    if (!mounted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _isModalSheetOpen || _isLiveDrawerOpen) return;
+      if (_errorMessage.isNotEmpty) {
+        _focusErrorPrimaryButton();
+      } else {
+        _restorePlayerRootFocus();
+      }
+    });
+  }
+
+  void _syncErrorFocusTransition() {
+    final errorVisible = _errorMessage.isNotEmpty;
+    if (errorVisible && !_wasErrorVisible) {
+      _wasErrorVisible = true;
+      _osdTimer?.cancel();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _focusErrorPrimaryButton();
+      });
+    } else if (!errorVisible && _wasErrorVisible) {
+      _wasErrorVisible = false;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _restorePlayerRootFocus();
+      });
+    }
+  }
+
+  void _openSourceOrEpisodeMenu() {
+    if (widget.isLiveMode) {
+      unawaited(_showLiveChannelDrawer());
+      return;
+    }
+    if (_canSwitchQualityOrRoute) {
+      unawaited(_showQualityAndRouteSheet());
+      return;
+    }
+    if ((_currentSource?.episodes.length ?? 0) > 1) {
+      unawaited(_showEpisodeOrChannelDrawer());
+    }
+  }
+
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final key = event.logicalKey;
+    final errorVisible = _errorMessage.isNotEmpty;
+    final isBackKey = key == LogicalKeyboardKey.escape ||
+        key == LogicalKeyboardKey.browserBack ||
+        key == LogicalKeyboardKey.goBack;
+    final isMenuKey = LiveChannelNavigator.isMenuKey(key);
+    final isDirectionKey = key == LogicalKeyboardKey.arrowLeft ||
+        key == LogicalKeyboardKey.arrowRight ||
+        key == LogicalKeyboardKey.arrowUp ||
+        key == LogicalKeyboardKey.arrowDown ||
+        key == LogicalKeyboardKey.tab;
+
+    // When a modal sheet / drawer is open, never swallow its keys.
+    if (_isModalSheetOpen || _isLiveDrawerOpen) {
+      return KeyEventResult.ignored;
+    }
+
+    // Error overlay active (both VOD & Live): NEVER swallow D-Pad navigation,
+    // select/enter activation, or menu key. Back still exits cleanly, Menu
+    // opens route/channel switcher directly, and directional/select keys
+    // operate the error overlay buttons (recovering focus into the card if
+    // focus ever lingered on the player root).
+    if (errorVisible) {
+      if (isBackKey) {
+        if (_isDesktop && _isDesktopFullscreen) {
+          _toggleDesktopFullscreen();
+        } else {
+          Navigator.of(context).maybePop();
+        }
+        return KeyEventResult.handled;
+      }
+      if (isMenuKey) {
+        _openSourceOrEpisodeMenu();
+        return KeyEventResult.handled;
+      }
+      if (widget.isLiveMode) {
+        if (key == LogicalKeyboardKey.channelUp) {
+          _zapLiveChannel(-1);
+          return KeyEventResult.handled;
+        }
+        if (key == LogicalKeyboardKey.channelDown) {
+          _zapLiveChannel(1);
+          return KeyEventResult.handled;
+        }
+      }
+      if (isDirectionKey || isTvActivateKey(key)) {
+        if (!_errorScopeNode.hasFocus) {
+          _focusErrorPrimaryButton();
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      }
+      return KeyEventResult.ignored;
+    }
 
     // When OSD is visible and focus is on an OSD control (e.g. TV remote D-pad),
     // allow directional and select/enter keys to operate the focused widget.
@@ -1738,7 +2166,7 @@ class _PlayerPageState extends State<PlayerPage> {
         drawerOpen: _isLiveDrawerOpen,
         focusedOnOsdChild: focusedOnOsdChild,
         osdVisible: _showOsd,
-        errorVisible: _errorMessage.isNotEmpty,
+        errorVisible: false,
       );
       switch (action) {
         case LiveRemoteAction.zapPrev:
@@ -1748,7 +2176,7 @@ class _PlayerPageState extends State<PlayerPage> {
           _zapLiveChannel(1);
           return KeyEventResult.handled;
         case LiveRemoteAction.openDrawer:
-          _showLiveChannelDrawer();
+          unawaited(_showLiveChannelDrawer());
           return KeyEventResult.handled;
         case LiveRemoteAction.toggleOsd:
           if (_showOsd && !focusedOnOsdChild) {
@@ -1785,13 +2213,20 @@ class _PlayerPageState extends State<PlayerPage> {
       }
     }
 
+    if (isMenuKey) {
+      _openSourceOrEpisodeMenu();
+      return KeyEventResult.handled;
+    }
+
     if (focusedOnOsdChild &&
         (key == LogicalKeyboardKey.arrowLeft ||
             key == LogicalKeyboardKey.arrowRight ||
             key == LogicalKeyboardKey.arrowUp ||
             key == LogicalKeyboardKey.arrowDown ||
             key == LogicalKeyboardKey.select ||
-            key == LogicalKeyboardKey.enter)) {
+            key == LogicalKeyboardKey.enter ||
+            key == LogicalKeyboardKey.numpadEnter ||
+            key == LogicalKeyboardKey.gameButtonA)) {
       _scheduleOsdAutoHide();
       return KeyEventResult.ignored;
     }
@@ -1828,8 +2263,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _toggleMute();
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.escape ||
-        key == LogicalKeyboardKey.browserBack) {
+    if (isBackKey) {
       if (_isDesktop && _isDesktopFullscreen) {
         _toggleDesktopFullscreen();
       } else {
@@ -1844,182 +2278,192 @@ class _PlayerPageState extends State<PlayerPage> {
   // Track, Speed, Aspect & Drawer Modals
   // ---------------------------------------------------------------------------
 
-  void _showTracksDialog() {
-    final audioTracks = _player.state.tracks.audio
-        .where((t) => t.id != 'auto' && t.id != 'no')
-        .toList();
-    final subTracks = _player.state.tracks.subtitle
-        .where((t) => t.id != 'auto' && t.id != 'no')
-        .toList();
-    final activeAudio = _player.state.track.audio;
-    final activeSub = _player.state.track.subtitle;
+  Future<void> _showTracksDialog() async {
+    if (_isModalSheetOpen) return;
+    final player = _player;
+    final audioTracks = player == null
+        ? const <AudioTrack>[]
+        : player.state.tracks.audio
+            .where((t) => t.id != 'auto' && t.id != 'no')
+            .toList();
+    final subTracks = player == null
+        ? const <SubtitleTrack>[]
+        : player.state.tracks.subtitle
+            .where((t) => t.id != 'auto' && t.id != 'no')
+            .toList();
+    final activeAudio = player?.state.track.audio;
+    final activeSub = player?.state.track.subtitle;
 
-    showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: CupoColors.surface,
-      builder: (ctx) {
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    '音轨与字幕',
-                    style: TextStyle(
-                      color: CupoColors.textPrimary,
-                      fontSize: 17,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-                  const Text(
-                    '音轨',
-                    style: TextStyle(
-                      color: CupoColors.textSecondary,
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  if (audioTracks.isEmpty)
+    _isModalSheetOpen = true;
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        backgroundColor: CupoColors.surface,
+        builder: (ctx) {
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
                     const Text(
-                      '当前片源仅包含默认音轨',
-                      style: TextStyle(color: CupoColors.textMuted, fontSize: 13),
-                    )
-                  else
+                      '音轨与字幕',
+                      style: TextStyle(
+                        color: CupoColors.textPrimary,
+                        fontSize: 17,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    const Text(
+                      '音轨',
+                      style: TextStyle(
+                        color: CupoColors.textSecondary,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    if (audioTracks.isEmpty)
+                      const Text(
+                        '当前片源仅包含默认音轨',
+                        style: TextStyle(
+                          color: CupoColors.textMuted,
+                          fontSize: 13,
+                        ),
+                      )
+                    else
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (var i = 0; i < audioTracks.length; i++)
+                            CupoFocusPill(
+                              label: _formatAudioTrackLabel(audioTracks[i]),
+                              selected: activeAudio?.id == audioTracks[i].id,
+                              autofocus: activeAudio?.id == audioTracks[i].id ||
+                                  (i == 0 && activeAudio == null),
+                              fontSize: 12.5,
+                              borderRadius: 10,
+                              backgroundColor: CupoColors.surfaceElevated,
+                              onSelect: () {
+                                _player?.setAudioTrack(audioTracks[i]);
+                                Navigator.of(ctx).pop();
+                              },
+                            ),
+                        ],
+                      ),
+                    const SizedBox(height: 18),
+                    const Text(
+                      '内封 / 外挂字幕',
+                      style: TextStyle(
+                        color: CupoColors.textSecondary,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
                     Wrap(
                       spacing: 8,
                       runSpacing: 8,
                       children: [
-                        for (final track in audioTracks)
-                          ChoiceChip(
-                            label: Text(_formatAudioTrackLabel(track)),
-                            selected: activeAudio.id == track.id,
-                            selectedColor: CupoColors.red,
+                        CupoFocusPill(
+                          label: '关闭字幕',
+                          selected: activeSub == null || activeSub.id == 'no',
+                          autofocus: audioTracks.isEmpty &&
+                              (activeSub == null || activeSub.id == 'no'),
+                          fontSize: 12.5,
+                          borderRadius: 10,
+                          backgroundColor: CupoColors.surfaceElevated,
+                          onSelect: () {
+                            _player?.setSubtitleTrack(SubtitleTrack.no());
+                            Navigator.of(ctx).pop();
+                          },
+                        ),
+                        for (final track in subTracks)
+                          CupoFocusPill(
+                            label: _formatSubtitleTrackLabel(track),
+                            selected: activeSub?.id == track.id,
+                            autofocus: audioTracks.isEmpty &&
+                                activeSub?.id == track.id,
+                            fontSize: 12.5,
+                            borderRadius: 10,
                             backgroundColor: CupoColors.surfaceElevated,
-                            labelStyle: TextStyle(
-                              color: activeAudio.id == track.id
-                                  ? Colors.white
-                                  : CupoColors.textPrimary,
-                              fontSize: 12.5,
-                            ),
-                            onSelected: (_) {
-                              _player.setAudioTrack(track);
+                            onSelect: () {
+                              _player?.setSubtitleTrack(track);
                               Navigator.of(ctx).pop();
                             },
                           ),
                       ],
                     ),
-                  const SizedBox(height: 18),
-                  const Text(
-                    '内封 / 外挂字幕',
-                    style: TextStyle(
-                      color: CupoColors.textSecondary,
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      );
+    } finally {
+      _isModalSheetOpen = false;
+      _restoreFocusAfterModalClosed();
+    }
+  }
+
+  Future<void> _showSpeedSheet() async {
+    if (_isModalSheetOpen) return;
+    _isModalSheetOpen = true;
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        backgroundColor: CupoColors.surface,
+        builder: (ctx) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  '播放倍速',
+                  style: TextStyle(
+                    color: CupoColors.textPrimary,
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
                   ),
-                  const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      ChoiceChip(
-                        label: const Text('关闭字幕'),
-                        selected: activeSub.id == 'no',
-                        selectedColor: CupoColors.red,
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    for (final rate in _speedOptions)
+                      CupoFocusPill(
+                        label: '${rate}x',
+                        selected: (_speed - rate).abs() < 0.01,
+                        autofocus: (_speed - rate).abs() < 0.01,
+                        fontSize: 13,
+                        borderRadius: 10,
                         backgroundColor: CupoColors.surfaceElevated,
-                        labelStyle: TextStyle(
-                          color: activeSub.id == 'no'
-                              ? Colors.white
-                              : CupoColors.textPrimary,
-                          fontSize: 12.5,
-                        ),
-                        onSelected: (_) {
-                          _player.setSubtitleTrack(SubtitleTrack.no());
+                        onSelect: () {
+                          if (!mounted) return;
+                          unawaited(_setPlaybackRate(rate));
+                          _showHudHint('倍速 ${rate}x');
                           Navigator.of(ctx).pop();
                         },
                       ),
-                      for (final track in subTracks)
-                        ChoiceChip(
-                          label: Text(_formatSubtitleTrackLabel(track)),
-                          selected: activeSub.id == track.id,
-                          selectedColor: CupoColors.red,
-                          backgroundColor: CupoColors.surfaceElevated,
-                          labelStyle: TextStyle(
-                            color: activeSub.id == track.id
-                                ? Colors.white
-                                : CupoColors.textPrimary,
-                            fontSize: 12.5,
-                          ),
-                          onSelected: (_) {
-                            _player.setSubtitleTrack(track);
-                            Navigator.of(ctx).pop();
-                          },
-                        ),
-                    ],
-                  ),
-                ],
-              ),
+                  ],
+                ),
+              ],
             ),
           ),
-        );
-      },
-    );
-  }
-
-  void _showSpeedSheet() {
-    showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: CupoColors.surface,
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                '播放倍速',
-                style: TextStyle(
-                  color: CupoColors.textPrimary,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 10,
-                runSpacing: 10,
-                children: [
-                  for (final rate in _speedOptions)
-                    ChoiceChip(
-                      label: Text('${rate}x'),
-                      selected: (_speed - rate).abs() < 0.01,
-                      selectedColor: CupoColors.red,
-                      backgroundColor: CupoColors.surfaceElevated,
-                      labelStyle: TextStyle(
-                        color: (_speed - rate).abs() < 0.01
-                            ? Colors.white
-                            : CupoColors.textPrimary,
-                      ),
-                      onSelected: (_) {
-                        if (!mounted) return;
-                        unawaited(_setPlaybackRate(rate));
-                        _showHudHint('倍速 ${rate}x');
-                        Navigator.of(ctx).pop();
-                      },
-                    ),
-                ],
-              ),
-            ],
-          ),
         ),
-      ),
-    );
+      );
+    } finally {
+      _isModalSheetOpen = false;
+      _restoreFocusAfterModalClosed();
+    }
   }
 
   bool get _canSwitchQualityOrRoute {
@@ -2028,114 +2472,120 @@ class _PlayerPageState extends State<PlayerPage> {
     return _variants.length > 1 || routeCount > 1;
   }
 
-  void _showQualityAndRouteSheet() {
-    if (!_canSwitchQualityOrRoute) return;
+  Future<void> _showQualityAndRouteSheet() async {
+    if (!_canSwitchQualityOrRoute || _isModalSheetOpen) return;
     final routes = widget.vod?.playSources ?? const <PlaySource>[];
+    final hasVariants = _variants.length > 1;
+    final safeRouteIndex = routes.isEmpty
+        ? 0
+        : _routeIndex.clamp(0, routes.length - 1);
 
-    showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: CupoColors.surface,
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  '清晰度与线路切换',
-                  style: TextStyle(
-                    color: CupoColors.textPrimary,
-                    fontSize: 17,
-                    fontWeight: FontWeight.w700,
-                  ),
+    _isModalSheetOpen = true;
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        backgroundColor: CupoColors.surface,
+        builder: (ctx) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+            child: SingleChildScrollView(
+              child: FocusTraversalGroup(
+                policy: OrderedTraversalPolicy(),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      '清晰度与线路切换',
+                      style: TextStyle(
+                        color: CupoColors.textPrimary,
+                        fontSize: 17,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    if (hasVariants) ...[
+                      const SizedBox(height: 14),
+                      const Text(
+                        '清晰度（支持 8 路原画 / CDN 流畅秒切）',
+                        style: TextStyle(
+                          color: CupoColors.textSecondary,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (var i = 0; i < _variants.length; i++)
+                            CupoFocusPill(
+                              key: ValueKey('player_variant_pill_$i'),
+                              label: _variants[i].useLocalProxy
+                                  ? '${_variants[i].label} · ${(LocalStreamProxy.isPlaylistUrl(_variants[i].url) || _variants[i].isTranscoded) ? '免限速代理' : (_variants[i].mirrorUrls.length > 1 ? '16路加速' : '${_variants[i].isVip == false ? widget.sourceManager.panResolver.streamProxy.effectiveNonVipConcurrencyFor(_variants[i].url) : widget.sourceManager.panResolver.streamProxy.maxConcurrency}路加速')}'
+                                  : _variants[i].label,
+                              selected: i == _selectedVariantIndex,
+                              autofocus: i == _selectedVariantIndex,
+                              fontSize: 12.5,
+                              borderRadius: 10,
+                              backgroundColor: CupoColors.surfaceElevated,
+                              onSelect: () {
+                                Navigator.of(ctx).pop();
+                                if (!mounted || i == _selectedVariantIndex) {
+                                  return;
+                                }
+                                unawaited(
+                                  _openVariantAt(i, preservePosition: true),
+                                );
+                              },
+                            ),
+                        ],
+                      ),
+                    ],
+                    if (routes.length > 1) ...[
+                      const SizedBox(height: 18),
+                      const Text(
+                        '播放线路',
+                        style: TextStyle(
+                          color: CupoColors.textSecondary,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (var i = 0; i < routes.length; i++)
+                            CupoFocusPill(
+                              key: ValueKey('player_route_pill_$i'),
+                              label: routes[i].name,
+                              selected: i == safeRouteIndex,
+                              autofocus: !hasVariants && i == safeRouteIndex,
+                              fontSize: 12.5,
+                              borderRadius: 10,
+                              backgroundColor: CupoColors.surfaceElevated,
+                              onSelect: () {
+                                Navigator.of(ctx).pop();
+                                if (!mounted) return;
+                                _switchVodRoute(i);
+                              },
+                            ),
+                        ],
+                      ),
+                    ],
+                  ],
                 ),
-                if (_variants.length > 1) ...[
-                  const SizedBox(height: 14),
-                  const Text(
-                    '清晰度（支持 8 路原画 / CDN 流畅秒切）',
-                    style: TextStyle(
-                      color: CupoColors.textSecondary,
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      for (var i = 0; i < _variants.length; i++)
-                        ChoiceChip(
-                          label: Text(
-                            _variants[i].useLocalProxy
-                                ? '${_variants[i].label} · ${LocalStreamProxy.isPlaylistUrl(_variants[i].url) ? '免限速代理' : '8路加速'}'
-                                : _variants[i].label,
-                          ),
-                          selected: i == _selectedVariantIndex,
-                          selectedColor: CupoColors.red,
-                          backgroundColor: CupoColors.surfaceElevated,
-                          labelStyle: TextStyle(
-                            color: i == _selectedVariantIndex
-                                ? Colors.white
-                                : CupoColors.textPrimary,
-                            fontSize: 12.5,
-                            fontWeight: i == _selectedVariantIndex
-                                ? FontWeight.w700
-                                : FontWeight.w500,
-                          ),
-                          onSelected: (_) {
-                            Navigator.of(ctx).pop();
-                            if (!mounted || i == _selectedVariantIndex) return;
-                            unawaited(_openVariantAt(i, preservePosition: true));
-                          },
-                        ),
-                    ],
-                  ),
-                ],
-                if (routes.length > 1) ...[
-                  const SizedBox(height: 18),
-                  const Text(
-                    '播放线路',
-                    style: TextStyle(
-                      color: CupoColors.textSecondary,
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      for (var i = 0; i < routes.length; i++)
-                        ChoiceChip(
-                          label: Text(routes[i].name),
-                          selected: i == _routeIndex,
-                          selectedColor: CupoColors.red,
-                          backgroundColor: CupoColors.surfaceElevated,
-                          labelStyle: TextStyle(
-                            color: i == _routeIndex
-                                ? Colors.white
-                                : CupoColors.textPrimary,
-                            fontSize: 12.5,
-                          ),
-                          onSelected: (_) {
-                            Navigator.of(ctx).pop();
-                            if (!mounted) return;
-                            _switchVodRoute(i);
-                          },
-                        ),
-                    ],
-                  ),
-                ],
-              ],
+              ),
             ),
           ),
         ),
-      ),
-    );
+      );
+    } finally {
+      _isModalSheetOpen = false;
+      _restoreFocusAfterModalClosed();
+    }
   }
 
   static String _formatSpeed(double bytesPerSecond) {
@@ -2162,18 +2612,33 @@ class _PlayerPageState extends State<PlayerPage> {
     return parts.join(' · ');
   }
 
+  String get _proxyWorkerBadge {
+    final maxW = _proxyMaxWorkers;
+    if (maxW <= 0) return '并发加速';
+    final active = _proxyActiveWorkers.clamp(0, maxW);
+    final eff = _proxyEffectiveWorkers > 0 ? _proxyEffectiveWorkers : maxW;
+    if (active > 0) {
+      return '$active/$maxW路加速';
+    }
+    return '$eff/$maxW路加速';
+  }
+
   String get _topTelemetryLabel {
     final speed = _formatSpeed(_proxySpeedBps);
     if (_isResolving) return '解析中';
     if (_isBuffering) {
-      if (speed.isNotEmpty) return '缓冲中 · $speed';
+      if (speed.isNotEmpty) {
+        return _isProxyAccelerated
+            ? '缓冲中 · $_proxyWorkerBadge · $speed'
+            : '缓冲中 · $speed';
+      }
       if (_bufferingPercent > 0 && _bufferingPercent < 99.5) {
         return '缓冲中 ${_bufferingPercent.round()}%';
       }
       return '缓冲中...';
     }
     if (_isProxyAccelerated && speed.isNotEmpty) {
-      return '8路加速 · $speed';
+      return '$_proxyWorkerBadge · $speed';
     }
     if (!widget.isLiveMode && _duration.inMilliseconds > 0) {
       final aheadSec = (_bufferedPosition - _position).inSeconds;
@@ -2203,7 +2668,7 @@ class _PlayerPageState extends State<PlayerPage> {
       } catch (_) {}
       return;
     }
-    final platform = _player.platform;
+    final platform = _player?.platform;
     if (platform is NativePlayer) {
       await PlayerAspectSpec.applyToMpv(platform.setProperty, spec);
     }
@@ -2226,93 +2691,43 @@ class _PlayerPageState extends State<PlayerPage> {
     _wakeOsd();
   }
 
-  void _showEpisodeOrChannelDrawer() {
+  Future<void> _showEpisodeOrChannelDrawer() async {
     if (widget.isLiveMode) {
-      _showLiveChannelDrawer();
+      await _showLiveChannelDrawer();
       return;
     }
     final src = _currentSource;
-    if (src == null) return;
+    if (src == null || _isModalSheetOpen) return;
 
-    showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: CupoColors.surface,
-      isScrollControlled: true,
-      builder: (ctx) => DraggableScrollableSheet(
-        expand: false,
-        initialChildSize: 0.55,
-        maxChildSize: 0.85,
-        builder: (_, scrollCtrl) => Padding(
-          padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '选集 · ${src.name}（共 ${src.episodes.length} 集）',
-                style: const TextStyle(
-                  color: CupoColors.textPrimary,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const SizedBox(height: 14),
-              Expanded(
-                child: GridView.builder(
-                  controller: scrollCtrl,
-                  gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                    maxCrossAxisExtent: 150,
-                    mainAxisSpacing: 10,
-                    crossAxisSpacing: 10,
-                    childAspectRatio: 2.9,
-                  ),
-                  itemCount: src.episodes.length,
-                  itemBuilder: (_, idx) {
-                    final ep = src.episodes[idx];
-                    final selected = idx == _episodeIndex;
-                    return InkWell(
-                      borderRadius: BorderRadius.circular(10),
-                      onTap: () {
-                        Navigator.of(ctx).pop();
-                        if (!mounted) return;
-                        _playEpisode(idx, seekMs: 0);
-                      },
-                      child: Container(
-                        alignment: Alignment.center,
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
-                        decoration: BoxDecoration(
-                          color: selected
-                              ? CupoColors.red
-                              : CupoColors.surfaceElevated,
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(
-                            color: selected
-                                ? CupoColors.red
-                                : CupoColors.hairline,
-                          ),
-                        ),
-                        child: Text(
-                          ep.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: selected
-                                ? Colors.white
-                                : CupoColors.textPrimary,
-                            fontSize: 12.5,
-                            fontWeight:
-                                selected ? FontWeight.w700 : FontWeight.w500,
-                          ),
-                        ),
-                      ),
-                    );
-                  },
-                ),
-              ),
-            ],
+    final isCompactHeight = MediaQuery.sizeOf(context).height < 450;
+    _isModalSheetOpen = true;
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        backgroundColor: CupoColors.surface,
+        isScrollControlled: true,
+        useSafeArea: true,
+        constraints: const BoxConstraints(maxWidth: 900),
+        builder: (ctx) => DraggableScrollableSheet(
+          expand: false,
+          initialChildSize: isCompactHeight ? 0.82 : 0.62,
+          maxChildSize: 0.9,
+          builder: (_, scrollCtrl) => PlayerEpisodeSheet(
+            source: src,
+            currentEpisodeIndex: _episodeIndex,
+            scrollController: scrollCtrl,
+            onSelectEpisode: (idx) {
+              Navigator.of(ctx).pop();
+              if (!mounted) return;
+              _playEpisode(idx, seekMs: 0);
+            },
           ),
         ),
-      ),
-    );
+      );
+    } finally {
+      _isModalSheetOpen = false;
+      _restoreFocusAfterModalClosed();
+    }
   }
 
   Future<void> _showLiveChannelDrawer() async {
@@ -2401,6 +2816,7 @@ class _PlayerPageState extends State<PlayerPage> {
                                 Navigator.of(ctx).pop();
                                 if (!mounted) return;
                                 _liveConnectWatchdog?.cancel();
+                                _streamErrorSelfHeal.clear();
                                 setState(() {
                                   _liveLineIndex = i;
                                   _errorMessage = '';
@@ -2429,6 +2845,7 @@ class _PlayerPageState extends State<PlayerPage> {
                               _liveConnectWatchdog?.cancel();
                               Navigator.of(ctx).pop();
                               if (!mounted) return;
+                              _streamErrorSelfHeal.clear();
                               setState(() {
                                 _liveGroupIndex = activeGroupIdx;
                                 _liveChannelIndex = idx;
@@ -2513,9 +2930,7 @@ class _PlayerPageState extends State<PlayerPage> {
       );
     } finally {
       _isLiveDrawerOpen = false;
-      if (mounted) {
-        _keyboardFocusNode.requestFocus();
-      }
+      _restoreFocusAfterModalClosed();
     }
   }
 
@@ -2533,9 +2948,11 @@ class _PlayerPageState extends State<PlayerPage> {
 
   @override
   Widget build(BuildContext context) {
+    _syncErrorFocusTransition();
     final screenW = MediaQuery.sizeOf(context).width;
+    final errorVisible = _errorMessage.isNotEmpty;
     final interceptBackToHideLiveOsd =
-        widget.isLiveMode && _showOsd && _osdChildFocused && _errorMessage.isEmpty;
+        widget.isLiveMode && _showOsd && _osdChildFocused && !errorVisible;
 
     return PopScope(
       canPop: !interceptBackToHideLiveOsd,
@@ -2547,76 +2964,148 @@ class _PlayerPageState extends State<PlayerPage> {
       },
       child: Scaffold(
         backgroundColor: Colors.black,
-      body: Focus(
-        focusNode: _keyboardFocusNode,
-        autofocus: true,
-        onKeyEvent: _handleKeyEvent,
-        child: MouseRegion(
-          onHover: (_) => _wakeOsd(),
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              // Native libmpv 4K Video surface or Apple AVPlayerLayer 1600-nit EDR view
-              Center(
-                child: _isNativeEdrActive
-                    ? _buildNativeAppleEdrSurface()
-                    : Video(
-                        key: _videoKey,
-                        controller: _videoController,
-                        controls: NoVideoControls,
-                        fit: _videoBoxFit,
-                        aspectRatio: _videoAspectRatio,
-                        fill: Colors.black,
-                        subtitleViewConfiguration: const SubtitleViewConfiguration(
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 24,
-                            fontWeight: FontWeight.w600,
-                            shadows: [
-                              Shadow(color: Colors.black, blurRadius: 8),
-                            ],
+        body: Focus(
+          focusNode: _keyboardFocusNode,
+          autofocus: true,
+          onKeyEvent: _handleKeyEvent,
+          child: MouseRegion(
+            onHover: (_) => _wakeOsd(),
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                // Native libmpv 4K Video surface or Apple AVPlayerLayer 1600-nit EDR view
+                Center(
+                  child: _isNativeEdrActive
+                      ? _buildNativeAppleEdrSurface()
+                      : (_videoController != null
+                          ? Video(
+                              key: _videoKey,
+                              controller: _videoController!,
+                              controls: NoVideoControls,
+                              fit: _videoBoxFit,
+                              aspectRatio: _videoAspectRatio,
+                              fill: Colors.black,
+                              subtitleViewConfiguration:
+                                  const SubtitleViewConfiguration(
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 24,
+                                  fontWeight: FontWeight.w600,
+                                  shadows: [
+                                    Shadow(color: Colors.black, blurRadius: 8),
+                                  ],
+                                ),
+                                padding: EdgeInsets.only(bottom: 36),
+                              ),
+                            )
+                          : const ColoredBox(color: Colors.black)),
+                ),
+
+                // Gesture layer (tap to toggle OSD; double-tap left/center/right;
+                // mobile/tablet left-half brightness & right-half volume swipe)
+                Positioned.fill(
+                  child: PlayerTouchGestureLayer.realtime(
+                    onTap: _toggleOsd,
+                    onDoubleTapDown: (details) {
+                      final dx = details.localPosition.dx;
+                      if (dx < screenW * 0.32) {
+                        _seekRelative(-10);
+                      } else if (dx > screenW * 0.68) {
+                        _seekRelative(10);
+                      } else {
+                        unawaited(_togglePlayOrPause());
+                        _showHudHint(_isPlaying ? '暂停' : '播放');
+                      }
+                    },
+                    allowHorizontalSeek: _duration.inMilliseconds > 0,
+                    readProgress: () => (_position, _duration),
+                    onHorizontalSeekCommit: (target) {
+                      unawaited(_seekToPosition(target));
+                    },
+                  ),
+                ),
+
+                // Buffering / Resolving indicator (bottom-aligned, lifts above OSD bar & hides while dragging)
+                ValueListenableBuilder(
+                  valueListenable: _bufferStatus,
+                  builder: (_, status, _) {
+                    if (!_isResolving &&
+                        (!status.$1 || errorVisible || _isDraggingSlider)) {
+                      return const SizedBox.shrink();
+                    }
+                    return Positioned(
+                      left: 16,
+                      right: 16,
+                      bottom: _showOsd ? 132 : 24,
+                      child: SafeArea(
+                        top: false,
+                        child: Center(
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 18,
+                              vertical: 10,
+                            ),
+                            decoration: BoxDecoration(
+                              color: const Color(0xCC0A0B0E),
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(color: CupoColors.hairline),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2.2,
+                                    color: CupoColors.red,
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Flexible(
+                                  child: Text(
+                                    _isResolving ? _resolvingHint : status.$2,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: const TextStyle(
+                                      color: CupoColors.textPrimary,
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(width: 8),
+                                TextButton(
+                                  onPressed: () {
+                                    _liveConnectWatchdog?.cancel();
+                                    Navigator.of(context).maybePop();
+                                  },
+                                  style: TextButton.styleFrom(
+                                    foregroundColor: CupoColors.textSecondary,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 4,
+                                    ),
+                                    minimumSize: Size.zero,
+                                    tapTargetSize:
+                                        MaterialTapTargetSize.shrinkWrap,
+                                  ),
+                                  child: const Text('停止'),
+                                ),
+                              ],
+                            ),
                           ),
-                          padding: EdgeInsets.only(bottom: 36),
                         ),
                       ),
-              ),
-
-              // Gesture layer (tap to toggle OSD; double-tap left/center/right;
-              // mobile/tablet left-half brightness & right-half volume swipe)
-              Positioned.fill(
-                child: PlayerTouchGestureLayer(
-                  onTap: _toggleOsd,
-                  onDoubleTapDown: (details) {
-                    final dx = details.localPosition.dx;
-                    if (dx < screenW * 0.32) {
-                      _seekRelative(-10);
-                    } else if (dx > screenW * 0.68) {
-                      _seekRelative(10);
-                    } else {
-                      unawaited(_togglePlayOrPause());
-                      _showHudHint(_isPlaying ? '暂停' : '播放');
-                    }
-                  },
-                  allowHorizontalSeek: _duration.inMilliseconds > 0,
-                  currentPosition: _position,
-                  totalDuration: _duration,
-                  onHorizontalSeekCommit: (target) {
-                    unawaited(_seekToPosition(target));
+                    );
                   },
                 ),
-              ),
 
-              // Buffering / Resolving indicator (bottom-aligned, lifts above OSD bar & hides while dragging)
-              if (_isResolving ||
-                  (_isBuffering &&
-                      _errorMessage.isEmpty &&
-                      !_isDraggingSlider))
-                Positioned(
-                  left: 16,
-                  right: 16,
-                  bottom: _showOsd ? 132 : 24,
-                  child: SafeArea(
-                    top: false,
+                if (_isMobile) _buildMobileRightVolumeBar(),
+
+                // Center transient HUD hint (+10s, Volume, Speed, Pause)
+                if (_centerHudHint.isNotEmpty)
+                  IgnorePointer(
                     child: Center(
                       child: Container(
                         padding: const EdgeInsets.symmetric(
@@ -2624,219 +3113,297 @@ class _PlayerPageState extends State<PlayerPage> {
                           vertical: 10,
                         ),
                         decoration: BoxDecoration(
-                          color: const Color(0xCC0A0B0E),
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(color: CupoColors.hairline),
+                          color: const Color(0xD90A0B0E),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: CupoColors.hairlineStrong),
                         ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const SizedBox(
-                              width: 16,
-                              height: 16,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2.2,
-                                color: CupoColors.red,
-                              ),
-                            ),
-                            const SizedBox(width: 10),
-                            Flexible(
-                              child: Text(
-                                _isResolving
-                                    ? _resolvingHint
-                                    : _bufferingStatusLabel,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  color: CupoColors.textPrimary,
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w500,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            TextButton(
-                              onPressed: () {
-                                _liveConnectWatchdog?.cancel();
-                                Navigator.of(context).maybePop();
-                              },
-                              style: TextButton.styleFrom(
-                                foregroundColor: CupoColors.textSecondary,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                  vertical: 4,
-                                ),
-                                minimumSize: Size.zero,
-                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                              ),
-                              child: const Text('停止'),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-
-              // Center transient HUD hint (+10s, Volume, Speed, Pause)
-              if (_centerHudHint.isNotEmpty)
-                IgnorePointer(
-                  child: Center(
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 18,
-                        vertical: 10,
-                      ),
-                      decoration: BoxDecoration(
-                        color: const Color(0xD90A0B0E),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: CupoColors.hairlineStrong),
-                      ),
-                      child: Text(
-                        _centerHudHint,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 15,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-
-              if (_isMobile) _buildMobileRightVolumeBar(),
-
-              // Error / Cloud Auth Required card
-              if (_errorMessage.isNotEmpty)
-                Center(
-                  child: Container(
-                    constraints: const BoxConstraints(maxWidth: 440),
-                    margin: const EdgeInsets.all(24),
-                    padding: const EdgeInsets.all(22),
-                    decoration: BoxDecoration(
-                      color: CupoColors.surface.withValues(alpha: 0.95),
-                      borderRadius: BorderRadius.circular(18),
-                      border: Border.all(color: CupoColors.hairlineStrong),
-                    ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          _needsCloudAuth
-                              ? Icons.cloud_off_rounded
-                              : Icons.error_outline_rounded,
-                          color: _needsCloudAuth
-                              ? CupoColors.gold
-                              : CupoColors.red,
-                          size: 38,
-                        ),
-                        const SizedBox(height: 12),
-                        Text(
-                          _errorMessage,
-                          textAlign: TextAlign.center,
+                        child: Text(
+                          _centerHudHint,
                           style: const TextStyle(
-                            color: CupoColors.textPrimary,
-                            fontSize: 14,
-                            height: 1.5,
+                            color: Colors.white,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
                           ),
                         ),
-                        const SizedBox(height: 18),
-                        Wrap(
-                          spacing: 12,
-                          runSpacing: 8,
-                          alignment: WrapAlignment.center,
-                          children: [
-                            if (widget.isLiveMode) ...[
-                              if ((_currentLiveChannel?.urls.length ?? 0) > 1)
-                                FilledButton.icon(
-                                  key: const ValueKey('live_error_next_line_btn'),
-                                  autofocus: true,
-                                  onPressed: _switchNextLiveLineFromError,
-                                  icon: const Icon(Icons.alt_route_rounded),
-                                  label: const Text('切换下一线路'),
-                                ),
-                              OutlinedButton.icon(
-                                key: const ValueKey('live_error_retry_btn'),
-                                autofocus:
-                                    (_currentLiveChannel?.urls.length ?? 0) <= 1,
-                                onPressed: _loadCurrentMedia,
-                                icon: const Icon(Icons.refresh_rounded),
-                                label: const Text('重试'),
-                              ),
-                              OutlinedButton.icon(
-                                key: const ValueKey(
-                                  'live_error_next_channel_btn',
-                                ),
-                                onPressed: _switchNextLiveChannelNow,
-                                icon: const Icon(Icons.skip_next_rounded),
-                                label: const Text('切下一频道'),
-                              ),
-                              TextButton(
-                                onPressed: () => Navigator.of(context).pop(),
-                                child: const Text('返回'),
-                              ),
-                            ] else ...[
-                              if (_needsCloudAuth &&
-                                  widget.onOpenCloudSettings != null)
-                                FilledButton.icon(
-                                  autofocus: true,
-                                  onPressed: () {
-                                    Navigator.of(context).pop();
-                                    widget.onOpenCloudSettings?.call();
-                                  },
-                                  icon: const Icon(Icons.qr_code_scanner_rounded),
-                                  label: const Text('前往设置扫码绑定'),
-                                ),
-                              OutlinedButton.icon(
-                                autofocus: !(_needsCloudAuth &&
-                                    widget.onOpenCloudSettings != null),
-                                onPressed: _loadCurrentMedia,
-                                icon: const Icon(Icons.refresh_rounded),
-                                label: const Text('重试'),
-                              ),
-                              TextButton(
-                                onPressed: () => Navigator.of(context).pop(),
-                                child: const Text('返回'),
-                              ),
-                            ],
-                          ],
-                        ),
-                      ],
+                      ),
                     ),
                   ),
-                ),
 
-              // Cinema OSD Overlay
-              Focus(
-                canRequestFocus: false,
-                skipTraversal: true,
-                onFocusChange: (hasFocus) {
-                  if (_osdChildFocused != hasFocus && mounted) {
-                    setState(() => _osdChildFocused = hasFocus);
-                  }
-                },
-                child: ExcludeFocus(
-                  excluding: !_showOsd,
-                  child: IgnorePointer(
-                    ignoring: !_showOsd,
-                    child: AnimatedOpacity(
-                      opacity: _showOsd ? 1.0 : 0.0,
-                      duration: const Duration(milliseconds: 220),
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          _buildTopBar(),
-                          _buildBottomBar(),
-                        ],
+                // Cinema OSD Overlay (excluded from focus & pointer when error
+                // overlay is active so TV D-Pad stays cleanly on error actions)
+                Focus(
+                  canRequestFocus: false,
+                  skipTraversal: true,
+                  onFocusChange: (hasFocus) {
+                    if (_osdChildFocused != hasFocus && mounted) {
+                      setState(() => _osdChildFocused = hasFocus);
+                    }
+                  },
+                  child: ExcludeFocus(
+                    excluding: !_showOsd || errorVisible,
+                    child: IgnorePointer(
+                      ignoring: !_showOsd || errorVisible,
+                      child: AnimatedOpacity(
+                        opacity: _showOsd && !errorVisible ? 1.0 : 0.0,
+                        duration: const Duration(milliseconds: 220),
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            _buildTopBar(),
+                            _buildBottomBar(),
+                          ],
+                        ),
                       ),
                     ),
                   ),
                 ),
-              ),
-            ],
+
+                // Error / Cloud Auth Required overlay (topmost Z-layer with
+                // isolated FocusScope and high-contrast TV action buttons)
+                if (errorVisible) _buildErrorOverlay(),
+              ],
+            ),
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildErrorOverlay() {
+    final hasBackupLiveLines = (_currentLiveChannel?.urls.length ?? 0) > 1;
+    final hasLiveDrawer = widget.liveGroups.isNotEmpty;
+    final showCloudBind = _needsCloudAuth && widget.onOpenCloudSettings != null;
+    final hasVodSwitchRoute = _canSwitchQualityOrRoute;
+    final hasVodEpisodes = (_currentSource?.episodes.length ?? 0) > 1;
+    final hasMenuDrawer =
+        widget.isLiveMode ? hasLiveDrawer : (hasVodSwitchRoute || hasVodEpisodes);
+
+    final buttons = <Widget>[];
+    var assignedPrimary = false;
+    FocusNode? takePrimaryFocusNode() {
+      if (assignedPrimary) return null;
+      assignedPrimary = true;
+      return _errorPrimaryFocusNode;
+    }
+
+    if (widget.isLiveMode) {
+      if (hasBackupLiveLines) {
+        final fn = takePrimaryFocusNode();
+        buttons.add(
+          CupoTvActionButton(
+            key: const ValueKey('live_error_next_line_btn'),
+            focusNode: fn,
+            autofocus: fn != null,
+            variant: CupoTvActionButtonVariant.primary,
+            icon: Icons.alt_route_rounded,
+            label: '切换下一线路',
+            onPressed: _switchNextLiveLineFromError,
+          ),
+        );
+      }
+      if (hasLiveDrawer) {
+        final fn = takePrimaryFocusNode();
+        buttons.add(
+          CupoTvActionButton(
+            key: const ValueKey('live_error_drawer_btn'),
+            focusNode: fn,
+            autofocus: fn != null,
+            variant: fn != null
+                ? CupoTvActionButtonVariant.primary
+                : CupoTvActionButtonVariant.secondary,
+            icon: Icons.live_tv_rounded,
+            label: '切换线路/选台',
+            onPressed: () => unawaited(_showLiveChannelDrawer()),
+          ),
+        );
+      }
+      final retryFn = takePrimaryFocusNode();
+      buttons.add(
+        CupoTvActionButton(
+          key: const ValueKey('live_error_retry_btn'),
+          focusNode: retryFn,
+          autofocus: retryFn != null,
+          variant: retryFn != null
+              ? CupoTvActionButtonVariant.primary
+              : CupoTvActionButtonVariant.secondary,
+          icon: Icons.refresh_rounded,
+          label: '重试',
+          onPressed: _loadCurrentMedia,
+        ),
+      );
+      if (hasLiveDrawer) {
+        buttons.add(
+          CupoTvActionButton(
+            key: const ValueKey('live_error_next_channel_btn'),
+            variant: CupoTvActionButtonVariant.secondary,
+            icon: Icons.skip_next_rounded,
+            label: '切下一频道',
+            onPressed: _switchNextLiveChannelNow,
+          ),
+        );
+      }
+      buttons.add(
+        CupoTvActionButton(
+          key: const ValueKey('live_error_back_btn'),
+          variant: CupoTvActionButtonVariant.ghost,
+          icon: Icons.arrow_back_rounded,
+          label: '返回',
+          onPressed: () => Navigator.of(context).pop(),
+        ),
+      );
+    } else {
+      if (showCloudBind) {
+        final fn = takePrimaryFocusNode();
+        buttons.add(
+          CupoTvActionButton(
+            key: const ValueKey('vod_error_cloud_bind_btn'),
+            focusNode: fn,
+            autofocus: fn != null,
+            variant: CupoTvActionButtonVariant.primary,
+            icon: Icons.qr_code_scanner_rounded,
+            label: '前往设置扫码绑定',
+            onPressed: () {
+              Navigator.of(context).pop();
+              widget.onOpenCloudSettings?.call();
+            },
+          ),
+        );
+      }
+      if (hasVodSwitchRoute) {
+        final fn = takePrimaryFocusNode();
+        buttons.add(
+          CupoTvActionButton(
+            key: const ValueKey('vod_error_switch_route_btn'),
+            focusNode: fn,
+            autofocus: fn != null,
+            variant: fn != null
+                ? CupoTvActionButtonVariant.primary
+                : CupoTvActionButtonVariant.secondary,
+            icon: Icons.alt_route_rounded,
+            label: '切换线路',
+            onPressed: () => unawaited(_showQualityAndRouteSheet()),
+          ),
+        );
+      }
+      final retryFn = takePrimaryFocusNode();
+      buttons.add(
+        CupoTvActionButton(
+          key: const ValueKey('vod_error_retry_btn'),
+          focusNode: retryFn,
+          autofocus: retryFn != null,
+          variant: retryFn != null
+              ? CupoTvActionButtonVariant.primary
+              : CupoTvActionButtonVariant.secondary,
+          icon: Icons.refresh_rounded,
+          label: '重试',
+          onPressed: _loadCurrentMedia,
+        ),
+      );
+      if (hasVodEpisodes) {
+        buttons.add(
+          CupoTvActionButton(
+            key: const ValueKey('vod_error_episodes_btn'),
+            variant: CupoTvActionButtonVariant.secondary,
+            icon: Icons.video_library_rounded,
+            label: '选集',
+            onPressed: () => unawaited(_showEpisodeOrChannelDrawer()),
+          ),
+        );
+      }
+      buttons.add(
+        CupoTvActionButton(
+          key: const ValueKey('vod_error_back_btn'),
+          variant: CupoTvActionButtonVariant.ghost,
+          icon: Icons.arrow_back_rounded,
+          label: '返回',
+          onPressed: () => Navigator.of(context).pop(),
+        ),
+      );
+    }
+
+    return Positioned.fill(
+      child: ColoredBox(
+        color: Colors.black.withValues(alpha: 0.56),
+        child: FocusScope(
+          node: _errorScopeNode,
+          autofocus: true,
+          child: Center(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(20),
+              child: Container(
+                key: const ValueKey('player_error_card'),
+                constraints: const BoxConstraints(maxWidth: 520),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 24,
+                  vertical: 22,
+                ),
+                decoration: BoxDecoration(
+                  color: CupoColors.surface.withValues(alpha: 0.97),
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: CupoColors.hairlineStrong),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.65),
+                      blurRadius: 28,
+                      offset: const Offset(0, 12),
+                    ),
+                  ],
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      _needsCloudAuth
+                          ? Icons.cloud_off_rounded
+                          : Icons.error_outline_rounded,
+                      color: _needsCloudAuth ? CupoColors.gold : CupoColors.red,
+                      size: 38,
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      _errorMessage,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        color: CupoColors.textPrimary,
+                        fontSize: 14,
+                        height: 1.5,
+                      ),
+                    ),
+                    const SizedBox(height: 18),
+                    FocusTraversalGroup(
+                      policy: OrderedTraversalPolicy(),
+                      child: Wrap(
+                        spacing: 12,
+                        runSpacing: 10,
+                        alignment: WrapAlignment.center,
+                        children: [
+                          for (var i = 0; i < buttons.length; i++)
+                            FocusTraversalOrder(
+                              order: NumericFocusOrder(i.toDouble()),
+                              child: buttons[i],
+                            ),
+                        ],
+                      ),
+                    ),
+                    if (hasMenuDrawer) ...[
+                      const SizedBox(height: 14),
+                      Text(
+                        widget.isLiveMode
+                            ? '遥控器方向键切换操作 · 菜单键快速打开切台/换线列表'
+                            : '遥控器方向键切换操作 · 菜单键快速打开换源/选集',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          color: CupoColors.textMuted,
+                          fontSize: 11.5,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -2875,37 +3442,43 @@ class _PlayerPageState extends State<PlayerPage> {
                   ),
                 ),
               ),
-              if (_topTelemetryLabel.isNotEmpty) ...[
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 9,
-                    vertical: 4,
-                  ),
-                  decoration: BoxDecoration(
-                    color: _isBuffering
-                        ? CupoColors.gold.withValues(alpha: 0.22)
-                        : Colors.white.withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(
-                      color: _isBuffering
-                          ? CupoColors.gold.withValues(alpha: 0.5)
-                          : CupoColors.hairline,
+              ValueListenableBuilder(
+                valueListenable: _telemetry,
+                builder: (_, badge, _) {
+                  if (badge.$2.isEmpty) return const SizedBox.shrink();
+                  return Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 9,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: badge.$1
+                            ? CupoColors.gold.withValues(alpha: 0.22)
+                            : Colors.white.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: badge.$1
+                              ? CupoColors.gold.withValues(alpha: 0.5)
+                              : CupoColors.hairline,
+                        ),
+                      ),
+                      child: Text(
+                        badge.$2,
+                        style: TextStyle(
+                          color: badge.$1
+                              ? CupoColors.gold
+                              : CupoColors.textPrimary,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
                     ),
-                  ),
-                  child: Text(
-                    _topTelemetryLabel,
-                    style: TextStyle(
-                      color: _isBuffering
-                          ? CupoColors.gold
-                          : CupoColors.textPrimary,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-              ],
+                  );
+                },
+              ),
               if (widget.isLiveMode && _currentLiveChannel != null) ...[
                 IconButton(
                   onPressed: () async {
@@ -2986,11 +3559,6 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Widget _buildBottomBar() {
-    final totalMs = _duration.inMilliseconds.toDouble();
-    final currentMs = _isDraggingSlider
-        ? _dragSliderMs
-        : _position.inMilliseconds.toDouble().clamp(0.0, totalMs > 0 ? totalMs : 1.0);
-
     return Container(
       decoration: const BoxDecoration(
         gradient: LinearGradient(
@@ -3006,66 +3574,89 @@ class _PlayerPageState extends State<PlayerPage> {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (!widget.isLiveMode || _duration.inMilliseconds > 0)
-                Row(
-                  children: [
-                    Text(
-                      formatPlaybackTime(currentMs.round()),
-                      style: const TextStyle(
-                        color: CupoColors.textPrimary,
-                        fontSize: 12,
-                        fontFeatures: [FontFeature.tabularFigures()],
+              ValueListenableBuilder(
+                valueListenable: _timeline,
+                builder: (_, progress, _) {
+                  if (widget.isLiveMode &&
+                      progress.duration.inMilliseconds <= 0) {
+                    return const SizedBox.shrink();
+                  }
+                  final totalMs = progress.duration.inMilliseconds.toDouble();
+                  final currentMs = progress.preview ??
+                      progress.position.inMilliseconds
+                          .toDouble()
+                          .clamp(0.0, totalMs);
+                  return Row(
+                    children: [
+                      Text(
+                        formatPlaybackTime(currentMs.round()),
+                        style: const TextStyle(
+                          color: CupoColors.textPrimary,
+                          fontSize: 12,
+                          fontFeatures: [FontFeature.tabularFigures()],
+                        ),
                       ),
-                    ),
-                    Expanded(
-                      child: Slider(
-                        value: totalMs > 0 ? currentMs.clamp(0.0, totalMs) : 0.0,
-                        max: totalMs > 0 ? totalMs : 1.0,
-                        onChangeStart: (v) {
-                          setState(() {
+                      Expanded(
+                        child: Slider(
+                          value: totalMs > 0
+                              ? currentMs.clamp(0.0, totalMs)
+                              : 0.0,
+                          max: totalMs > 0 ? totalMs : 1.0,
+                          secondaryTrackValue: progress.buffered.inMilliseconds
+                              .toDouble()
+                              .clamp(0.0, totalMs),
+                          onChangeStart: (v) {
                             _isDraggingSlider = true;
                             _dragSliderMs = v;
-                          });
-                          _osdTimer?.cancel();
-                        },
-                        onChanged: (v) {
-                          setState(() => _dragSliderMs = v);
-                        },
-                        onChangeEnd: (v) {
-                          setState(() => _isDraggingSlider = false);
-                          unawaited(
-                            _seekToPosition(Duration(milliseconds: v.round())),
-                          );
-                          _scheduleOsdAutoHide();
-                        },
+                            _publishProgress();
+                            _osdTimer?.cancel();
+                          },
+                          onChanged: (v) {
+                            _dragSliderMs = v;
+                            _publishProgress();
+                          },
+                          onChangeEnd: (v) {
+                            _isDraggingSlider = false;
+                            _publishProgress();
+                            unawaited(
+                              _seekToPosition(
+                                  Duration(milliseconds: v.round())),
+                            );
+                            _scheduleOsdAutoHide();
+                          },
+                        ),
                       ),
-                    ),
-                    Text(
-                      formatPlaybackTime(_duration.inMilliseconds),
-                      style: const TextStyle(
-                        color: CupoColors.textSecondary,
-                        fontSize: 12,
-                        fontFeatures: [FontFeature.tabularFigures()],
+                      Text(
+                        formatPlaybackTime(progress.duration.inMilliseconds),
+                        style: const TextStyle(
+                          color: CupoColors.textSecondary,
+                          fontSize: 12,
+                          fontFeatures: [FontFeature.tabularFigures()],
+                        ),
                       ),
-                    ),
-                  ],
-                ),
+                    ],
+                  );
+                },
+              ),
               const SizedBox(height: 4),
               Row(
                 children: [
-                  IconButton(
-                    onPressed: () {
-                      unawaited(_togglePlayOrPause());
-                      _wakeOsd();
-                    },
-                    icon: Icon(
-                      _isPlaying
-                          ? Icons.pause_rounded
-                          : Icons.play_arrow_rounded,
-                      size: 28,
-                      color: Colors.white,
+                  ValueListenableBuilder(
+                    valueListenable: _playing,
+                    builder: (_, playing, _) => IconButton(
+                      onPressed: () {
+                        unawaited(_togglePlayOrPause());
+                        _wakeOsd();
+                      },
+                      icon: Icon(
+                        playing
+                            ? Icons.pause_rounded
+                            : Icons.play_arrow_rounded,
+                        size: 28,
+                        color: Colors.white,
+                      ),
+                      tooltip: playing ? '暂停' : '播放',
                     ),
-                    tooltip: _isPlaying ? '暂停' : '播放',
                   ),
                   if (!widget.isLiveMode && _hasNextEpisode)
                     IconButton(

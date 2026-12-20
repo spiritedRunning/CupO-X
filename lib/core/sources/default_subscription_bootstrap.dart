@@ -39,7 +39,7 @@ class DefaultSubscriptionBootstrap {
   /// entries to the latest [defaultSubUrl].
   Future<bool> applyOfflineFallbackIfNeeded(SourceManager manager) async {
     final b64 = defaultSubB64.trim();
-    if (b64.isEmpty) return false;
+    if (b64.isEmpty || manager.isMultiRepo) return false;
 
     final url = defaultSubUrl.trim();
     try {
@@ -158,7 +158,9 @@ class DefaultSubscriptionBootstrap {
     Future<SubscriptionImportResult> Function(String url)? remoteFetcher,
   }) async {
     final url = defaultSubUrl.trim();
-    if (url.isEmpty) return false;
+    if (url.isEmpty || manager.isMultiRepo || manager.isSwitchingRepo) {
+      return false;
+    }
 
     final currentSub = manager.storage.subscriptionUrl.trim();
     if (!isOfficialBuiltinSubUrl(currentSub, url)) {
@@ -167,12 +169,23 @@ class DefaultSubscriptionBootstrap {
     }
 
     try {
+      final id = manager.selectionRevision;
       final fetcher = remoteFetcher ?? manager.subscriptionLoader.loadFromUrl;
       final result = await fetcher(url);
-      if (result.sites.isEmpty) {
+      if (id != manager.selectionRevision ||
+          manager.isSwitchingRepo ||
+          result.sites.isEmpty) {
         return false;
       }
-      return await _mergeBuiltinSubscription(manager, result, url: url);
+      final previous = manager.activeSourceId;
+      final changed =
+          await _mergeBuiltinSubscription(manager, result, url: url);
+      if (changed &&
+          id == manager.selectionRevision &&
+          previous != manager.activeSourceId) {
+        await manager.loadHome(forceRefresh: true);
+      }
+      return changed;
     } catch (_) {
       return false;
     }

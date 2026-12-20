@@ -12,6 +12,7 @@ import '../../core/sources/source_manager.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/cinema_backdrop.dart';
+import '../widgets/episode_picker_widgets.dart';
 import '../widgets/tv_focusable.dart';
 import 'player_page.dart';
 
@@ -52,7 +53,11 @@ class DetailPage extends StatefulWidget {
       final p = detectPanProviderForEpisode(ep);
       if (p != null) return p;
     }
-    final lower = source.name.toLowerCase();
+    return _nameProvider(source.name);
+  }
+
+  static PanProvider? _nameProvider(String name) {
+    final lower = name.toLowerCase();
     if (lower.contains('百度')) return PanProvider.baidu;
     if (lower.contains('夸克')) return PanProvider.quark;
     if (lower.contains('uc')) return PanProvider.uc;
@@ -70,6 +75,11 @@ class DetailPage extends StatefulWidget {
   }) {
     final provider = detectPanProviderForEpisode(ep) ??
         (source != null ? detectPanProviderForSource(source) : null);
+    return _resolvedLabel(ep, provider, index, maxLen);
+  }
+
+  static String _resolvedLabel(
+      PlayEpisode ep, PanProvider? provider, int index, int maxLen) {
     if (provider == null) {
       return _formatEpisodeLabel(ep.name, maxLen: maxLen);
     }
@@ -129,6 +139,19 @@ class DetailPage extends StatefulWidget {
 
     if (s.isEmpty || RegExp(r'^#?\d+$').hasMatch(s)) {
       return '资源${index + 1}';
+    }
+
+    // Preserve full descriptive variety/dated cloud filenames (e.g.
+    // `2026.10.29_第3期（下）加更版_4K`) so different editions under the same
+    // episode never collapse into duplicate `第03集 · 4K` chips. Bare movie
+    // qualifiers like `加长版`/`完整版` are excluded so movies such as
+    // `指环王.2001.加长版.2160p.REMUX.mkv` still purify cleanly below.
+    final isDescriptiveVariety = RegExp(
+      r'(?:20\d{2}[.\-_]\d{1,2}[.\-_]\d{1,2}|第\s*\d+\s*期|正片|加更|沉浸|纯享|抢鲜|先导|幕后|衍生|花絮|未播|彩蛋|特辑|番外|会员版|直拍|陪看)',
+    ).hasMatch(s);
+    if (isDescriptiveVariety) {
+      final cleanedVariety = s.replaceAll(RegExp(r'\s+'), ' ').trim();
+      return _formatEpisodeLabel(cleanedVariety, maxLen: maxLen);
     }
 
     // Extract explicit episode marker (S01E01 / EP01 / E01 / 第01集 / SP01).
@@ -241,6 +264,37 @@ class DetailPage extends StatefulWidget {
   State<DetailPage> createState() => _DetailPageState();
 }
 
+/// One immutable route object owns one set of labels, in original order.
+class EpisodeRouteLabels {
+  EpisodeRouteLabels._(PlaySource source) {
+    providers = source.episodes
+        .map(DetailPage.detectPanProviderForEpisode)
+        .toList(growable: false);
+    requiredProviders = providers.nonNulls.toSet();
+    provider =
+        requiredProviders.firstOrNull ?? DetailPage._nameProvider(source.name);
+    labels = List.generate(
+        providers.length,
+        (i) => DetailPage._resolvedLabel(
+            source.episodes[i], providers[i] ?? provider, i, 160),
+        growable: false);
+    hasLongNames = EpisodePickerHelper.hasLongTitles(labels);
+  }
+
+  static final _cache = Expando<EpisodeRouteLabels>();
+  factory EpisodeRouteLabels(PlaySource source) =>
+      _cache[source] ??= EpisodeRouteLabels._(source);
+
+  late final List<PanProvider?> providers;
+  late final Set<PanProvider> requiredProviders;
+  late final PanProvider? provider;
+  late final List<String> labels;
+  late final bool hasLongNames;
+
+  int originalIndex(int displayIndex, bool reversed) =>
+      reversed ? labels.length - 1 - displayIndex : displayIndex;
+}
+
 class _DetailPageState extends State<DetailPage> {
   static const int _pageChunkSize = 20;
 
@@ -249,6 +303,7 @@ class _DetailPageState extends State<DetailPage> {
   WatchHistoryItem? _history;
   bool _isFavorite = false;
   bool _isLoadingDetail = true;
+  String _detailError = '';
   bool _synopsisExpanded = false;
   bool _reversedOrder = false;
   int _selectedRouteIndex = 0;
@@ -273,6 +328,12 @@ class _DetailPageState extends State<DetailPage> {
   }
 
   Future<void> _loadMetadataAndDetail() async {
+    if (mounted) {
+      setState(() {
+        _isLoadingDetail = true;
+        _detailError = '';
+      });
+    }
     final metaFuture = widget.sourceManager.mediaMetaService.fetchMeta(
       _vod.title,
       rawYear: _vod.year,
@@ -294,6 +355,7 @@ class _DetailPageState extends State<DetailPage> {
       setState(() {
         _vod = detailed;
         _isLoadingDetail = false;
+        _detailError = '';
         if (_history != null && _vod.playSources.isNotEmpty) {
           _selectedRouteIndex =
               _history!.routeIndex.clamp(0, _vod.playSources.length - 1);
@@ -301,8 +363,13 @@ class _DetailPageState extends State<DetailPage> {
           _selectedRouteIndex = 0;
         }
       });
-    } catch (_) {
-      if (mounted) setState(() => _isLoadingDetail = false);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _isLoadingDetail = false;
+          _detailError = '详情加载失败：$e';
+        });
+      }
     }
   }
 
@@ -359,12 +426,11 @@ class _DetailPageState extends State<DetailPage> {
   }
 
   PanProvider? _detectSourcePanProvider(PlaySource source) =>
-      DetailPage.detectPanProviderForSource(source);
+      EpisodeRouteLabels(source).provider;
 
   bool _routeNeedsCloudBinding(PlaySource source) {
     final storage = widget.sourceManager.storage;
-    for (final ep in source.episodes) {
-      final provider = DetailPage.detectPanProviderForEpisode(ep);
+    for (final provider in EpisodeRouteLabels(source).requiredProviders) {
       if (provider == PanProvider.quark &&
           storage.quarkCookie.trim().isEmpty) {
         return true;
@@ -642,7 +708,7 @@ class _DetailPageState extends State<DetailPage> {
                             ),
                           ],
                           const SizedBox(height: 24),
-                          _buildRoutesAndEpisodes(activeSource, isWide),
+                          _buildRoutesAndEpisodes(activeSource),
                           const SizedBox(height: 48),
                         ],
                       ),
@@ -770,7 +836,7 @@ class _DetailPageState extends State<DetailPage> {
     );
   }
 
-  Widget _buildRoutesAndEpisodes(PlaySource? activeSource, bool isWide) {
+  Widget _buildRoutesAndEpisodes(PlaySource? activeSource) {
     if (_isLoadingDetail && _vod.playSources.isEmpty) {
       return const Padding(
         padding: EdgeInsets.symmetric(vertical: 28),
@@ -795,39 +861,91 @@ class _DetailPageState extends State<DetailPage> {
     }
 
     if (_vod.playSources.isEmpty || activeSource == null) {
+      final msg = _detailError.isNotEmpty
+          ? _detailError
+          : '当前站点未解析到可播放线路，可重试加载或点击「搜同名」切换其他站源。';
       return Container(
+        key: const ValueKey('detail_empty_error_card'),
         padding: const EdgeInsets.all(20),
         decoration: BoxDecoration(
           color: CupoColors.surface,
           borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: CupoColors.hairline),
+          border: Border.all(
+            color: _detailError.isNotEmpty
+                ? CupoColors.red.withValues(alpha: 0.45)
+                : CupoColors.hairline,
+          ),
         ),
-        child: const Text(
-          '当前站点未解析到可播放线路，可点击上方「搜同名」切换其他站源。',
-          style: TextStyle(color: CupoColors.textSecondary),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  _detailError.isNotEmpty
+                      ? Icons.error_outline_rounded
+                      : Icons.info_outline_rounded,
+                  color: _detailError.isNotEmpty
+                      ? CupoColors.red
+                      : CupoColors.textSecondary,
+                  size: 20,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    msg,
+                    style: const TextStyle(
+                      color: CupoColors.textPrimary,
+                      fontSize: 13.5,
+                      height: 1.45,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            Wrap(
+              spacing: 12,
+              runSpacing: 8,
+              children: [
+                CupoTvActionButton(
+                  key: const ValueKey('detail_error_retry_btn'),
+                  variant: CupoTvActionButtonVariant.primary,
+                  icon: Icons.refresh_rounded,
+                  label: '重试加载',
+                  ensureVisibleOnFocus: true,
+                  onPressed: _loadMetadataAndDetail,
+                ),
+                if (widget.onSearchSameTitle != null)
+                  CupoTvActionButton(
+                    key: const ValueKey('detail_error_search_same_btn'),
+                    variant: CupoTvActionButtonVariant.secondary,
+                    icon: Icons.search_rounded,
+                    label: '搜同名换源',
+                    ensureVisibleOnFocus: true,
+                    onPressed: () {
+                      final kw = TitleCleaner.cleanTitle(_vod.title);
+                      Navigator.of(context).pop();
+                      widget.onSearchSameTitle?.call(kw);
+                    },
+                  ),
+              ],
+            ),
+          ],
         ),
       );
     }
 
     final needsCloudAuth = _routeNeedsCloudBinding(activeSource);
     final total = activeSource.episodes.length;
-    final indexedEpisodes = List<({int originalIndex, PlayEpisode ep})>.generate(
-      total,
-      (i) => (originalIndex: i, ep: activeSource.episodes[i]),
-    );
-    final ordered =
-        _reversedOrder ? indexedEpisodes.reversed.toList() : indexedEpisodes;
-
-    // Paginate into 20-episode ranges when > 24 episodes
-    final useChunks = ordered.length > 24;
-    final chunkCount = useChunks ? (ordered.length / _pageChunkSize).ceil() : 1;
+    final routeLabels = EpisodeRouteLabels(activeSource);
+    final useChunks = total > 24;
+    final chunkCount = useChunks ? (total / _pageChunkSize).ceil() : 1;
     final safeChunk = _selectedChunkIndex.clamp(0, chunkCount - 1);
-    final visible = useChunks
-        ? ordered.sublist(
-            safeChunk * _pageChunkSize,
-            ((safeChunk + 1) * _pageChunkSize).clamp(0, ordered.length),
-          )
-        : ordered;
+    final start = safeChunk * _pageChunkSize;
+    final visibleCount =
+        useChunks ? (total - start).clamp(0, _pageChunkSize) : total;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -928,7 +1046,7 @@ class _DetailPageState extends State<DetailPage> {
                   CupoFocusPill(
                     key: ValueKey('detail_chunk_$c'),
                     label:
-                        '${c * _pageChunkSize + 1}-${((c + 1) * _pageChunkSize).clamp(1, ordered.length)}',
+                        '${c * _pageChunkSize + 1}-${((c + 1) * _pageChunkSize).clamp(1, total)}',
                     selected: c == safeChunk,
                     autoSelectOnFocus: true,
                     fontSize: 12,
@@ -938,7 +1056,9 @@ class _DetailPageState extends State<DetailPage> {
                       horizontal: 12,
                       vertical: 6,
                     ),
-                    onSelect: () => setState(() => _selectedChunkIndex = c),
+                    onSelect: () {
+                      setState(() => _selectedChunkIndex = c);
+                    },
                   ),
                 ],
               ],
@@ -949,79 +1069,76 @@ class _DetailPageState extends State<DetailPage> {
         const SizedBox(height: 14),
         Builder(
           builder: (_) {
-            final labels = [
-              for (final e in visible)
-                DetailPage.formatEpisodeChipLabel(
-                  e.ep,
-                  source: activeSource,
-                  index: e.originalIndex,
-                  maxLen: isWide ? 36 : 30,
-                ),
-            ];
-            final hasLongNames = labels.any((l) => l.length > 14);
-            return GridView.builder(
+            return EpisodeAdaptiveCollection(
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
-              gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
-                maxCrossAxisExtent:
-                    hasLongNames ? (isWide ? 360 : 320) : 170,
-                mainAxisSpacing: 10,
-                crossAxisSpacing: 10,
-                childAspectRatio:
-                    hasLongNames ? (isWide ? 5.6 : 4.8) : 3.1,
-              ),
-              itemCount: visible.length,
-              itemBuilder: (_, idx) {
-                final entry = visible[idx];
+              itemCount: visibleCount,
+              isLongTitleMode: routeLabels.hasLongNames,
+              itemBuilder: (_, idx, layout) {
+                final originalIndex =
+                    routeLabels.originalIndex(start + idx, _reversedOrder);
                 final isResumedEp = _history != null &&
                     _history!.routeIndex == _selectedRouteIndex &&
-                    _history!.episodeIndex == entry.originalIndex;
-                final fullName = entry.ep.panFileName.isNotEmpty
-                    ? entry.ep.panFileName
-                    : entry.ep.name;
-                final displayLabel = labels[idx];
+                    _history!.episodeIndex == originalIndex;
+                final fullName = EpisodePickerHelper.fullTitle(
+                    activeSource.episodes[originalIndex]);
+                final displayLabel = routeLabels.labels[originalIndex];
 
-                return Tooltip(
-                  message: fullName,
-                  waitDuration: const Duration(milliseconds: 350),
-                  child: CupoFocusableBox(
-                    onTap: () => _openPlayer(
-                      routeIndex: _selectedRouteIndex,
-                      episodeIndex: entry.originalIndex,
-                      positionMs: isResumedEp ? _history!.positionMs : 0,
+                return EpisodeInteractiveTile(
+                  key: ValueKey('detail_episode_tile_$originalIndex'),
+                  fullTitle: fullName,
+                  onTap: () => _openPlayer(
+                    routeIndex: _selectedRouteIndex,
+                    episodeIndex: originalIndex,
+                    positionMs: isResumedEp ? _history!.positionMs : 0,
+                  ),
+                  builder: (_, focused, hovered) => AnimatedContainer(
+                    duration: const Duration(milliseconds: 140),
+                    constraints: const BoxConstraints(
+                      minHeight: EpisodePickerHelper.minTileHeight,
                     ),
-                    builder: (_, focused, hovered) => AnimatedContainer(
-                      duration: const Duration(milliseconds: 140),
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
-                      decoration: BoxDecoration(
-                        color: isResumedEp
-                            ? CupoColors.red.withValues(alpha: 0.22)
-                            : (focused || hovered
-                                ? CupoColors.surfaceElevated
-                                : CupoColors.surface),
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(
-                          color: focused
-                              ? Colors.white
-                              : (isResumedEp
-                                  ? CupoColors.red
-                                  : CupoColors.hairline),
-                          width: focused ? 2.0 : (isResumedEp ? 1.3 : 1.0),
-                        ),
-                        boxShadow: focused
-                            ? [
-                                BoxShadow(
-                                  color: Colors.white.withValues(alpha: 0.16),
-                                  blurRadius: 10,
-                                ),
-                              ]
-                            : const [],
+                    padding: EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: layout.isLongTitleMode ? 10 : 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: isResumedEp
+                          ? CupoColors.red.withValues(alpha: 0.22)
+                          : (focused || hovered
+                              ? CupoColors.surfaceElevated
+                              : CupoColors.surface),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: focused
+                            ? Colors.white
+                            : (isResumedEp
+                                ? CupoColors.red
+                                : (hovered
+                                    ? Colors.white.withValues(alpha: 0.35)
+                                    : CupoColors.hairline)),
+                        width: focused
+                            ? (isResumedEp ? 2.4 : 2.0)
+                            : (isResumedEp ? 1.3 : 1.0),
                       ),
-                      alignment: hasLongNames
+                      boxShadow: focused
+                          ? [
+                              BoxShadow(
+                                color: Colors.white.withValues(alpha: 0.20),
+                                blurRadius: 10,
+                              ),
+                            ]
+                          : const [],
+                    ),
+                    alignment: layout.isLongTitleMode
+                        ? Alignment.centerLeft
+                        : Alignment.center,
+                    child: Align(
+                      alignment: layout.isLongTitleMode
                           ? Alignment.centerLeft
                           : Alignment.center,
                       child: Row(
-                        mainAxisAlignment: hasLongNames
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        mainAxisAlignment: layout.isLongTitleMode
                             ? MainAxisAlignment.start
                             : MainAxisAlignment.center,
                         children: [
@@ -1033,24 +1150,48 @@ class _DetailPageState extends State<DetailPage> {
                             ),
                             const SizedBox(width: 4),
                           ],
-                          Flexible(
+                        if (layout.isLongTitleMode)
+                          Expanded(
                             child: Text(
                               displayLabel,
-                              maxLines: 1,
+                              softWrap: true,
+                              maxLines: layout.maxLines,
                               overflow: TextOverflow.ellipsis,
+                              textAlign: TextAlign.left,
                               style: TextStyle(
                                 color: isResumedEp || focused
                                     ? Colors.white
                                     : CupoColors.textPrimary,
-                                fontSize: 13,
+                                fontSize: 12.5,
+                                height: 1.35,
+                                fontWeight: isResumedEp || focused
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                              ),
+                            ),
+                          )
+                        else
+                          Flexible(
+                            child: Text(
+                              displayLabel,
+                              softWrap: false,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                color: isResumedEp || focused
+                                    ? Colors.white
+                                    : CupoColors.textPrimary,
+                                fontSize: 12.5,
+                                height: 1.25,
                                 fontWeight: isResumedEp || focused
                                     ? FontWeight.w700
                                     : FontWeight.w500,
                               ),
                             ),
                           ),
-                        ],
-                      ),
+                      ],
+                    ),
                     ),
                   ),
                 );

@@ -1,8 +1,11 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
+import '../utils/http_client.dart' as cupo_http;
 import 'source_manager.dart';
+import 'subscription_loader.dart';
 
 /// Supported configuration payload types pushed from a phone browser over LAN.
 enum LanPushType {
@@ -95,6 +98,9 @@ class LanPushServer {
 
   static const int defaultPort = 9988;
   static const int defaultMaxBodyBytes = 8 * 1024 * 1024; // 8 MB cap (headroom for 5 MB M3U + JSON escaping)
+  static const String tokenHeaderName = 'x-cupo-token';
+  static const String tokenQueryParam = 'token';
+  static const int _pairTokenRandomBytes = 24;
 
   final LanPushHandler onPush;
   final int preferredPort;
@@ -102,18 +108,47 @@ class LanPushServer {
 
   HttpServer? _server;
   String? _lanIp;
+  String? _pairToken;
 
   bool get isRunning => _server != null;
   int? get port => _server?.port;
   String? get lanIp => _lanIp;
+  String? get pairToken => _pairToken;
   String? get pushUrl {
     final ip = _lanIp;
     final p = _server?.port;
-    if (ip == null || p == null) return null;
-    return 'http://$ip:$p/';
+    final token = _pairToken;
+    if (ip == null || p == null || token == null || token.isEmpty) return null;
+    return 'http://$ip:$p/?$tokenQueryParam=$token';
   }
 
-  /// Starts the LAN push HTTP server and returns the scannable `http://<ip>:<port>/` URL.
+  /// Generates a high-entropy 192-bit URL-safe pairing token using [Random.secure].
+  static String _generatePairToken() {
+    final rng = Random.secure();
+    final bytes = List<int>.generate(
+      _pairTokenRandomBytes,
+      (_) => rng.nextInt(256),
+    );
+    return base64UrlEncode(bytes).replaceAll('=', '');
+  }
+
+  /// Constant-time string comparison over UTF-8 bytes to prevent timing leaks.
+  static bool constantTimeEquals(String a, String b) {
+    final aBytes = utf8.encode(a);
+    final bBytes = utf8.encode(b);
+    final maxLen =
+        aBytes.length > bBytes.length ? aBytes.length : bBytes.length;
+    var diff = aBytes.length ^ bBytes.length;
+    for (var i = 0; i < maxLen; i++) {
+      final x = i < aBytes.length ? aBytes[i] : 0;
+      final y = i < bBytes.length ? bBytes[i] : 0;
+      diff |= x ^ y;
+    }
+    return diff == 0 && aBytes.isNotEmpty;
+  }
+
+  /// Starts the LAN push HTTP server and returns the scannable
+  /// `http://<ip>:<port>/?token=<pairToken>` URL.
   Future<String> start({int? portOverride}) async {
     if (_server != null) {
       return pushUrl!;
@@ -128,6 +163,7 @@ class LanPushServer {
     }
 
     _server = server;
+    _pairToken = _generatePairToken();
     _lanIp = await detectLocalLanIpv4();
 
     server.listen(
@@ -142,11 +178,13 @@ class LanPushServer {
     return pushUrl!;
   }
 
-  /// Strictly closes the listening socket and releases the port immediately.
+  /// Strictly closes the listening socket, revokes the pairing token, and
+  /// releases the port immediately.
   Future<void> stop() async {
     final server = _server;
     _server = null;
     _lanIp = null;
+    _pairToken = null;
     if (server != null) {
       try {
         await server.close(force: true);
@@ -185,47 +223,71 @@ class LanPushServer {
         }
         try {
           final res = await manager.importSubscription(value);
+          final multi = res.multiRepo;
           if (res.sites.isEmpty && res.lives.isEmpty) {
-            return const LanPushResult(
+            if (multi != null && multi.isMultiRepo) {
+              final hint = res.isAndroidJarOnly
+                  ? SubscriptionLoader.kAndroidJarOnlyMessage
+                  : '默认线路暂不可用，可在设置页或顶栏点击「换仓」切换其他线路';
+              return LanPushResult(
+                ok: true,
+                message: '已保存多仓订阅，未启用新站（共 ${multi.totalOptionCount} 条线路），$hint',
+              );
+            }
+            return LanPushResult(
               ok: false,
-              message: '订阅解析完成，但未发现可用的跨平台站源或直播源',
+              message: res.isAndroidJarOnly
+                  ? SubscriptionLoader.kAndroidJarOnlyMessage
+                  : '订阅解析完成，但未发现可用的跨平台站源或直播源',
               statusCode: HttpStatus.badRequest,
             );
           }
-          if (res.sites.isNotEmpty) {
-            unawaited(manager.loadHome(forceRefresh: true));
-          }
+          final msg = (multi != null && multi.isMultiRepo)
+              ? '已导入多仓「${multi.displayLabel}」（共 ${multi.totalOptionCount} 条线路），${res.loadSummary}'
+              : '已导入 ${res.loadSummary}';
           return LanPushResult(
             ok: true,
-            message: '已导入 ${res.sites.length} 个站源、${res.lives.length} 个直播源',
+            message: msg,
             siteCount: res.sites.length,
             liveCount: res.lives.length,
           );
         } catch (e) {
           return LanPushResult(
             ok: false,
-            message: '在线订阅拉取或解析失败：$e',
+            message:
+                '在线订阅拉取或解析失败：${cupo_http.HttpClient.redactCredentialsInText('$e')}',
             statusCode: HttpStatus.badRequest,
           );
         }
 
       case LanPushType.subscriptionJson:
         try {
-          final res = manager.subscriptionLoader.parseSubscriptionText(value);
+          final res = await manager.importSubscriptionText(value);
+          final multi = res.multiRepo;
           if (res.sites.isEmpty && res.lives.isEmpty) {
-            return const LanPushResult(
+            if (multi != null && multi.isMultiRepo) {
+              final hint = res.isAndroidJarOnly
+                  ? SubscriptionLoader.kAndroidJarOnlyMessage
+                  : '默认线路暂不可用，可在设置页或顶栏点击「换仓」切换其他线路';
+              return LanPushResult(
+                ok: true,
+                message: '已保存多仓订阅，未启用新站（共 ${multi.totalOptionCount} 条线路），$hint',
+              );
+            }
+            return LanPushResult(
               ok: false,
-              message: 'JSON 内容中未找到有效的站源或直播源',
+              message: res.isAndroidJarOnly
+                  ? SubscriptionLoader.kAndroidJarOnlyMessage
+                  : 'JSON 内容中未找到有效的站源或直播源',
               statusCode: HttpStatus.badRequest,
             );
           }
-          await manager.applySubscriptionResult(res);
-          if (res.sites.isNotEmpty) {
-            unawaited(manager.loadHome(forceRefresh: true));
-          }
+          final msg = (multi != null && multi.isMultiRepo)
+              ? '已导入多仓「${multi.displayLabel}」（共 ${multi.totalOptionCount} 条线路），${res.loadSummary}'
+              : '已导入 ${res.loadSummary}';
           return LanPushResult(
             ok: true,
-            message: '已导入 ${res.sites.length} 个站源、${res.lives.length} 个直播源',
+            message: msg,
             siteCount: res.sites.length,
             liveCount: res.lives.length,
           );
@@ -425,18 +487,96 @@ class LanPushServer {
   // HTTP Handling
   // ---------------------------------------------------------------------------
 
+  bool _verifyToken(String? candidate) {
+    final expected = _pairToken;
+    if (expected == null || expected.isEmpty) return false;
+    final trimmed = (candidate ?? '').trim();
+    if (trimmed.isEmpty) return false;
+    return constantTimeEquals(expected, trimmed);
+  }
+
+  /// Extracts a pairing token from `X-CupO-Token` header or `?token=` query.
+  String? _extractRequestToken(HttpRequest request) {
+    final headerToken = request.headers.value(tokenHeaderName);
+    if (headerToken != null && headerToken.trim().isNotEmpty) {
+      return headerToken.trim();
+    }
+    final queryToken = request.uri.queryParameters[tokenQueryParam];
+    if (queryToken != null && queryToken.trim().isNotEmpty) {
+      return queryToken.trim();
+    }
+    return null;
+  }
+
+  /// Validates browser `Origin` (and `Referer` when `Origin` is absent) against
+  /// the request's `Host` header to block cross-site CSRF from malicious tabs.
+  bool _isAllowedOriginOrReferer(HttpRequest request) {
+    final hostHeader = (request.headers.value(HttpHeaders.hostHeader) ?? '')
+        .trim();
+    final serverPort = _server?.port;
+    final parsedHost = hostHeader.isNotEmpty
+        ? Uri.tryParse('http://$hostHeader')
+        : null;
+    final expectedHost = parsedHost?.host.toLowerCase();
+    final expectedPort = (parsedHost != null && parsedHost.hasPort)
+        ? parsedHost.port
+        : (serverPort ?? 80);
+
+    bool matchesHost(Uri uri) {
+      final scheme = uri.scheme.toLowerCase();
+      if (scheme != 'http' && scheme != 'https') return false;
+      if (uri.host.isEmpty) return false;
+      final effectivePort = uri.hasPort
+          ? uri.port
+          : (scheme == 'https' ? 443 : 80);
+      if (expectedHost != null && expectedHost.isNotEmpty) {
+        return uri.host.toLowerCase() == expectedHost &&
+            effectivePort == expectedPort;
+      }
+      return serverPort != null && effectivePort == serverPort;
+    }
+
+    final origin = request.headers.value('origin')?.trim();
+    if (origin != null && origin.isNotEmpty) {
+      if (origin.toLowerCase() == 'null') return false;
+      final originUri = Uri.tryParse(origin);
+      if (originUri == null) return false;
+      return matchesHost(originUri);
+    }
+
+    final referer = request.headers.value(HttpHeaders.refererHeader)?.trim();
+    if (referer != null && referer.isNotEmpty) {
+      final refererUri = Uri.tryParse(referer);
+      if (refererUri == null) return false;
+      return matchesHost(refererUri);
+    }
+
+    return true;
+  }
+
   Future<void> _handleRequest(HttpRequest request) async {
     final response = request.response;
     response.headers.set('Cache-Control', 'no-store');
+    response.headers.set('Referrer-Policy', 'no-referrer');
+    response.headers.set('X-Frame-Options', 'DENY');
+    response.headers.set('X-Content-Type-Options', 'nosniff');
 
     try {
       final path = request.uri.path;
       final method = request.method.toUpperCase();
 
       if (method == 'GET' && (path == '/' || path == '/index.html')) {
+        final token = _extractRequestToken(request);
+        if (!_verifyToken(token)) {
+          response.statusCode = HttpStatus.forbidden;
+          response.headers.contentType = ContentType.html;
+          response.write(_forbiddenPageHtml);
+          await response.close();
+          return;
+        }
         response.statusCode = HttpStatus.ok;
         response.headers.contentType = ContentType.html;
-        response.write(_pushWebHtml);
+        response.write(_renderPushWebHtml(_pairToken!));
         await response.close();
         return;
       }
@@ -548,8 +688,95 @@ class LanPushServer {
     });
   }
 
+  /// Verifies Origin/Referer CSRF protection and pairing token before parsing
+  /// or applying any mutating API call. Rejects unauthorized requests with 403.
+  Future<Map<dynamic, dynamic>?> _authorizeAndReadJsonBody(
+    HttpRequest request,
+  ) async {
+    if (!_isAllowedOriginOrReferer(request)) {
+      await _writeJson(
+        request.response,
+        HttpStatus.forbidden,
+        const {
+          'ok': false,
+          'message': '拒绝跨站请求，请使用手机扫描屏幕二维码打开的页面推送',
+        },
+      );
+      return null;
+    }
+
+    final preToken = _extractRequestToken(request);
+    if (preToken != null) {
+      if (!_verifyToken(preToken)) {
+        await _writeJson(
+          request.response,
+          HttpStatus.forbidden,
+          const {
+            'ok': false,
+            'message': '配对令牌无效或已过期，请重新扫描屏幕上的二维码',
+          },
+        );
+        return null;
+      }
+      return _readJsonObjectBody(request);
+    }
+
+    // No header/query token: check body token without leaking 400 parse errors
+    // to unauthenticated callers.
+    if (request.contentLength > maxBodyBytes) {
+      await _writeJson(
+        request.response,
+        HttpStatus.forbidden,
+        const {
+          'ok': false,
+          'message': '缺少有效配对令牌，请重新扫描屏幕上的二维码',
+        },
+      );
+      return null;
+    }
+
+    final bytes = <int>[];
+    await for (final chunk in request) {
+      if (bytes.length + chunk.length > maxBodyBytes) {
+        await _writeJson(
+          request.response,
+          HttpStatus.forbidden,
+          const {
+            'ok': false,
+            'message': '缺少有效配对令牌，请重新扫描屏幕上的二维码',
+          },
+        );
+        return null;
+      }
+      bytes.addAll(chunk);
+    }
+
+    dynamic decoded;
+    try {
+      decoded = jsonDecode(utf8.decode(bytes));
+    } catch (_) {
+      decoded = null;
+    }
+
+    final bodyToken =
+        decoded is Map ? decoded[tokenQueryParam]?.toString().trim() : null;
+    if (!_verifyToken(bodyToken)) {
+      await _writeJson(
+        request.response,
+        HttpStatus.forbidden,
+        const {
+          'ok': false,
+          'message': '缺少有效配对令牌，请重新扫描屏幕上的二维码',
+        },
+      );
+      return null;
+    }
+
+    return decoded as Map<dynamic, dynamic>;
+  }
+
   Future<void> _handlePushApi(HttpRequest request) async {
-    final decoded = await _readJsonObjectBody(request);
+    final decoded = await _authorizeAndReadJsonBody(request);
     if (decoded == null) return;
 
     final payload = _extractPayload(decoded);
@@ -566,7 +793,7 @@ class LanPushServer {
   }
 
   Future<void> _handleLivePushApi(HttpRequest request) async {
-    final decoded = await _readJsonObjectBody(request);
+    final decoded = await _authorizeAndReadJsonBody(request);
     if (decoded == null) return;
 
     final payload = _extractLivePayload(decoded);
@@ -742,10 +969,57 @@ class LanPushServer {
   }
 
   // ---------------------------------------------------------------------------
-  // Embedded Dark Mobile-First Responsive Web UI (`GET /`)
+  // Embedded Dark Mobile-First Responsive Web UI (`GET /?token=<pairToken>`)
   // ---------------------------------------------------------------------------
 
-  static const String _pushWebHtml = r'''<!DOCTYPE html>
+  static String _renderPushWebHtml(String token) {
+    // Token is base64url-only; jsonEncode guarantees safe JS string injection.
+    return _pushWebHtmlTemplate.replaceFirst(
+      '__CUPO_PAIR_TOKEN_LITERAL__',
+      jsonEncode(token),
+    );
+  }
+
+  static const String _forbiddenPageHtml = r'''<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>CupO-X · 配对令牌无效</title>
+<style>
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #0A0B0E;
+    color: #F5F6FA;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+    padding: 24px;
+  }
+  .box {
+    max-width: 420px;
+    background: #14171F;
+    border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 16px;
+    padding: 24px;
+    text-align: center;
+  }
+  h1 { margin: 0 0 10px; font-size: 18px; color: #EF4444; }
+  p { margin: 0; font-size: 13.5px; color: #A0A6B5; line-height: 1.6; }
+</style>
+</head>
+<body>
+<div class="box">
+  <h1>403 · 配对令牌无效或已过期</h1>
+  <p>请重新扫描屏幕上的二维码，再打开局域网推送页面。</p>
+</div>
+</body>
+</html>
+''';
+
+  static const String _pushWebHtmlTemplate = r'''<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8" />
@@ -923,7 +1197,7 @@ class LanPushServer {
   <div class="card">
     <div id="panel-url" class="panel active">
       <h2>推送在线订阅 URL</h2>
-      <p class="desc">支持 TVBox JSON 订阅链接、单站 CMS 或网盘目录站地址，推送后设备自动导入并刷新首页。</p>
+      <p class="desc">支持 CatVodNode 聚合包 (<code>index.js.md5</code> / <code>index.js</code>，兼容 <code>user:pass@</code> Basic Auth)、CatVodOpen 单站 (.js / config.json)、TVBox JSON 订阅或单站 CMS/网盘地址，推送后设备自动导入、切换并刷新首页。</p>
       <label for="subUrl">订阅地址 (http / https)</label>
       <input id="subUrl" type="text" placeholder="https://.../cupo_x_sources.json" autocomplete="off" />
       <button class="primary" onclick="pushData('subscription_url', document.getElementById('subUrl').value, this)">一键推送订阅</button>
@@ -958,7 +1232,7 @@ class LanPushServer {
 
     <div id="panel-json" class="panel">
       <h2>粘贴 JSON 或上传本地 .json 文件</h2>
-      <p class="desc">可直接选择手机里的 <code>cupo_x_sources.json</code> 文件，或直接粘贴整段 JSON / Base64 订阅内容。</p>
+      <p class="desc">可直接选择手机里的 <code>cupo_x_sources.json</code> 或 CatVodOpen 配置，或直接粘贴整段 JSON / Base64 订阅内容。</p>
       <div class="file-row">
         <label class="file-btn" style="margin:0;">
           选择本地 .json 文件
@@ -1000,6 +1274,7 @@ class LanPushServer {
 </div>
 
 <script>
+const CUPO_PAIR_TOKEN = __CUPO_PAIR_TOKEN_LITERAL__;
 let currentFileName = '';
 let currentLiveFileName = '';
 function switchTab(id, btn) {
@@ -1085,7 +1360,10 @@ async function pushLive(mode, value, name, btn, fileName) {
     }
     const res = await fetch('/api/push/live', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'X-CupO-Token': CUPO_PAIR_TOKEN
+      },
       body: JSON.stringify(body)
     });
     const data = await res.json().catch(() => ({ ok: false, message: '设备返回了非 JSON 响应' }));
@@ -1109,7 +1387,10 @@ async function pushData(type, value, btn, fileName) {
   try {
     const res = await fetch('/api/push', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'X-CupO-Token': CUPO_PAIR_TOKEN
+      },
       body: JSON.stringify({ type: type, value: trimmed, fileName: fileName || '' })
     });
     const data = await res.json().catch(() => ({ ok: false, message: '设备返回了非 JSON 响应' }));

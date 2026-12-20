@@ -327,11 +327,13 @@ class CmsSourceEngine {
   }
 
   /// Splits Apple CMS `vod_play_from` and `vod_play_url` using `$$$`, `#`, `$`
-  /// and automatically identifies embedded Quark / UC share links.
+  /// and automatically identifies embedded Quark / UC / Baidu share links
+  /// (including `push://` CatVod prefixes).
   static List<PlaySource> parsePlaySources(
     String playFrom,
-    String playUrl,
-  ) {
+    String playUrl, {
+    String siteKey = '',
+  }) {
     final trimmedUrl = playUrl.trim();
     if (trimmedUrl.isEmpty) return const [];
 
@@ -368,13 +370,16 @@ class CmsSourceEngine {
         if (epUrl.isEmpty) continue;
         if (epName.isEmpty) epName = '第${epIdx + 1}集';
 
-        final pan = PanResolver.parsePanUrl(epUrl);
+        final unwrappedUrl = unwrapPushUrl(epUrl);
+        final pan = PanResolver.parsePanUrl(unwrappedUrl);
         episodes.add(
           PlayEpisode(
             name: epName,
-            url: pan?.canonicalUrl ?? epUrl,
+            url: pan?.canonicalUrl ?? unwrappedUrl,
             passcode: pan?.passcode ?? '',
             panProvider: pan?.provider.id ?? '',
+            siteKey: siteKey,
+            playFlag: sourceName,
           ),
         );
       }
@@ -438,6 +443,14 @@ class CmsSourceEngine {
   static bool isDirectPlayableSource(PlaySource source) =>
       routePlayabilityRank(source) == 0;
 
+  /// Strips CatVod/TVBox `push://` prefix (e.g. `push://https://pan.quark.cn/s/...`).
+  static String unwrapPushUrl(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.toLowerCase().startsWith('push://')) {
+      return trimmed.substring(7).trim();
+    }
+    return trimmed;
+  }
   VodItem? _parseJsonVod(Map<String, dynamic> map, SiteConfig site) {
     final id = (map['vod_id'] ?? '').toString().trim();
     final title = (map['vod_name'] ?? '').toString().trim();

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:flutter/foundation.dart';
 
@@ -10,16 +11,27 @@ import '../models/playback_models.dart';
 import '../models/site_config.dart';
 import '../models/vod_item.dart';
 import '../storage/storage_service.dart';
+import '../sync/lan_history_sync.dart';
 import '../update/update_service.dart';
 import '../utils/http_client.dart';
 import '../utils/poster_url_sanitizer.dart';
 import '../utils/title_cleaner.dart';
+import 'catpaw_bundle_host.dart';
+import 'catvod_js_engine.dart';
 import 'cms_source_engine.dart';
 import 'douban_discovery_engine.dart';
 import 'live_engine.dart';
 import 'pan_site_engine.dart';
 import 'pinyin_suggest_service.dart';
 import 'subscription_loader.dart';
+
+typedef _CatalogSnapshot = ({
+  String url,
+  MultiRepoConfig? manifest,
+  String activeKey,
+  List<SiteConfig> sites,
+  List<LiveSourceConfig> lives,
+});
 
 /// Unified application controller (`ChangeNotifier`) coordinating subscriptions,
 /// instant 0.1s Stale-While-Revalidate home snapshots, category paging, detail
@@ -28,8 +40,10 @@ import 'subscription_loader.dart';
 class SourceManager extends ChangeNotifier {
   SourceManager({
     required this.storage,
+    LanHistorySync? lanHistorySync,
     HttpClient? httpClient,
     CmsSourceEngine? cmsEngine,
+    CatVodJsEngine? catvodJsEngine,
     PanSiteEngine? panSiteEngine,
     PanResolver? panResolver,
     SubscriptionLoader? subscriptionLoader,
@@ -38,11 +52,14 @@ class SourceManager extends ChangeNotifier {
     DoubanDiscoveryEngine? doubanDiscoveryEngine,
     PinyinSuggestService? pinyinSuggestService,
     UpdateService? updateService,
-  }) : _http = httpClient ?? HttpClient() {
+  }) : lanHistorySync = lanHistorySync ?? LanHistorySync(storage),
+       _http = httpClient ?? HttpClient() {
     _cmsEngine = cmsEngine ?? CmsSourceEngine(httpClient: _http);
+    _catvodJsEngine = catvodJsEngine ?? CatVodJsEngine(httpClient: _http);
     _panResolver = panResolver ??
         PanResolver(
           storage: storage,
+          httpClient: _http,
           streamProxy: LocalStreamProxy(dohResolver: _http.dohResolver),
         );
     _panSiteEngine = panSiteEngine ??
@@ -63,8 +80,10 @@ class SourceManager extends ChangeNotifier {
   }
 
   final StorageService storage;
+  final LanHistorySync lanHistorySync;
   final HttpClient _http;
   late final CmsSourceEngine _cmsEngine;
+  late final CatVodJsEngine _catvodJsEngine;
   late final PanSiteEngine _panSiteEngine;
   late final PanResolver _panResolver;
   late final SubscriptionLoader _subscriptionLoader;
@@ -76,6 +95,29 @@ class SourceManager extends ChangeNotifier {
 
   List<SiteConfig> _sites = const [];
   List<LiveSourceConfig> _liveSources = const [];
+  MultiRepoConfig? _multiRepoConfig;
+  bool _isSwitchingRepo = false;
+  int _operation = 0;
+  int _homeRequest = 0;
+  int _catalogRevision = 0;
+  final _searches = <void Function()>{};
+
+  void _cancelSearches() {
+    for (final stop in _searches.toList()) {
+      stop();
+    }
+  }
+
+  void _catalogChanged() {
+    _catalogRevision++;
+    _cancelSearches();
+  }
+
+  int get catalogRevision => _catalogRevision;
+  int get selectionRevision => _operation;
+  String get activeSourceId => activeSite?.sourceId ?? '';
+  String _subscriptionUrl = '';
+  final _inspections = <String, StoreHouseInspectionResult>{};
   int _liveSourcesRevision = 0;
   String _lastImportedLiveUrl = '';
   String _activeSiteKey = '';
@@ -84,6 +126,7 @@ class SourceManager extends ChangeNotifier {
   String _homeError = '';
   bool _initialized = false;
 
+  CatVodJsEngine get catvodJsEngine => _catvodJsEngine;
   PanResolver get panResolver => _panResolver;
   LiveEngine get liveEngine => _liveEngine;
   MediaMetaService get mediaMetaService => _mediaMetaService;
@@ -91,7 +134,7 @@ class SourceManager extends ChangeNotifier {
   PinyinSuggestService get pinyinSuggest => _pinyinSuggest;
   UpdateService get updateService => _updateService;
 
-  List<SiteConfig> get sites => List<SiteConfig>.unmodifiable(_sites);
+  List<SiteConfig> get sites => _sites;
 
   /// Built-in Douban Discovery virtual site pinned #1 followed by all playable sites.
   List<SiteConfig> get allBrowsableSites => List<SiteConfig>.unmodifiable([
@@ -99,8 +142,14 @@ class SourceManager extends ChangeNotifier {
         ..._sites,
       ]);
 
-  List<LiveSourceConfig> get liveSources =>
-      List<LiveSourceConfig>.unmodifiable(_liveSources);
+  List<LiveSourceConfig> get liveSources => _liveSources;
+  MultiRepoConfig? get multiRepoConfig => _multiRepoConfig;
+  bool get isMultiRepo => _multiRepoConfig?.isMultiRepo ?? false;
+  bool get isSwitchingRepo => _isSwitchingRepo;
+  List<StoreHouseItem> get storeHouses =>
+      _multiRepoConfig?.storeHouses ?? const [];
+  List<RepoRouteItem> get repoRoutes => _multiRepoConfig?.routes ?? const [];
+  String get activeRepoDisplayName => _multiRepoConfig?.displayLabel ?? '';
   int get liveSourcesRevision => _liveSourcesRevision;
   String get lastImportedLiveUrl => _lastImportedLiveUrl;
   String get activeSiteKey => _activeSiteKey;
@@ -144,28 +193,51 @@ class SourceManager extends ChangeNotifier {
     return DoubanDiscoveryEngine.virtualSite;
   }
 
+  bool _disposed = false;
+
+  @override
+  void notifyListeners() {
+    if (_disposed) return;
+    super.notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    lanHistorySync.dispose();
+    _cancelSearches();
+    _operation++;
+    _homeRequest++;
+    unawaited(_catvodJsEngine.dispose());
+    super.dispose();
+  }
+
   /// Initializes storage, restores persisted sites, and synchronously loads
   /// the cached home snapshot for instant 0.1s SWR startup.
   Future<void> init() async {
     if (!storage.isInitialized) {
       await storage.init();
     }
-    _sites = _sortSitesByOrder(
+    _sites = List.unmodifiable(_sortSitesByOrder(
       storage
           .getSites()
           .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
           .toList(),
-    );
-    _liveSources = storage.getLiveSources();
+    ));
+    _liveSources = List.unmodifiable(storage.getLiveSources());
+    _subscriptionUrl = storage.subscriptionUrl;
+    _multiRepoConfig = _freezeManifest(storage.getMultiRepoConfig());
     _activeSiteKey = storage.activeSiteKey;
     if (_activeSiteKey.isEmpty) {
       _activeSiteKey = DoubanDiscoveryEngine.siteKey;
     }
 
+    _written = _snapshot;
+    final request = _homeRequest;
     final current = activeSite;
     if (current != null) {
-      final cached = await storage.readHomeSnapshot(current.key);
-      if (cached != null && !cached.isEmpty) {
+      final cached = await _cachedHome(current);
+      if (request == _homeRequest && cached != null && !cached.isEmpty) {
         _homeData = cached;
       }
     }
@@ -174,77 +246,285 @@ class SourceManager extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Imports a remote subscription / single CMS / Pan HTML URL, persists sites
-  /// and live sources, and activates the top-priority site.
-  Future<SubscriptionImportResult> importSubscription(String url) async {
-    final result = await _subscriptionLoader.loadFromUrl(url);
-    await _applyImportResult(result, subscriptionUrl: url);
-    return result;
+  static MultiRepoConfig? _freezeManifest(MultiRepoConfig? config) {
+    if (config == null || !config.isMultiRepo) return null;
+    return config.copyWith(
+        storeHouses: List.unmodifiable(config.storeHouses),
+        routes: List.unmodifiable(config.routes));
   }
 
-  /// Imports from raw JSON subscription text directly.
-  Future<SubscriptionImportResult> importSubscriptionText(
-    String rawText, {
-    String? baseUrl,
+  int _beginSelection({bool busy = false}) {
+    if (busy) _cancelSearches();
+    final id = ++_operation;
+    if (_isSwitchingRepo != busy) {
+      _isSwitchingRepo = busy;
+      if (busy) notifyListeners();
+    }
+    return id;
+  }
+
+  static const _obsolete = SubscriptionImportResult(warnings: ['已切换到其他选择']);
+
+  Future<SubscriptionImportResult> _select(
+    Future<SubscriptionImportResult> Function() load, {
+    String? url,
+    bool refresh = false,
+    int? operation,
   }) async {
-    final result =
-        _subscriptionLoader.parseSubscriptionText(rawText, baseUrl: baseUrl);
-    await _applyImportResult(result, subscriptionUrl: baseUrl);
-    return result;
+    final id = operation ?? _beginSelection(busy: true);
+    try {
+      final result = await load();
+      if (id != _operation) return _obsolete;
+      if (!result.usable &&
+          (refresh || url == null || result.multiRepo?.isMultiRepo != true)) {
+        return result;
+      }
+      final keep = refresh && result.sites.any((s) => s.key == _activeSiteKey);
+      _isSwitchingRepo = false;
+      final applied = await _applyImportResult(result,
+          subscriptionUrl: url,
+          activateFirstSite: !keep,
+          updateMultiRepo: true,
+          scheduleHome: true);
+      return id == _operation ? applied : _obsolete;
+    } catch (_) {
+      if (id != _operation) return _obsolete;
+      rethrow;
+    } finally {
+      if (id == _operation && _isSwitchingRepo) {
+        _isSwitchingRepo = false;
+        notifyListeners();
+      }
+    }
   }
 
-  /// Applies a pre-parsed [SubscriptionImportResult] cleanly without clearing
-  /// existing local sites if [result.sites] is empty.
+  Future<SubscriptionImportResult> importSubscription(String url) =>
+      _select(() => _subscriptionLoader.loadFromUrl(url),
+          url: HttpClient.normalizeUrl(url));
+
+  Future<SubscriptionImportResult> importSubscriptionText(String rawText,
+          {String? baseUrl}) =>
+      _select(() => _subscriptionLoader.loadFromText(rawText, baseUrl: baseUrl),
+          url: HttpClient.normalizeUrl(baseUrl ?? ''));
+
+  Future<SubscriptionImportResult?> refreshSubscription() async {
+    final current = _multiRepoConfig;
+    final url = current?.rootUrl ?? _subscriptionUrl;
+    if (url.isEmpty) return null;
+    _inspections.clear();
+    return _select(
+        () => _subscriptionLoader.loadFromUrl(
+              url,
+              preferredStoreHouseUrl: current?.activeStoreHouseUrl,
+              preferredStoreHouseName: current?.activeStoreHouseName,
+              preferredRouteUrl: current?.activeRouteUrl,
+              preferredRouteName: current?.activeRouteName,
+            ),
+        url: url,
+        refresh: true);
+  }
+
+  Future<StoreHouseInspectionResult> inspectStoreHouse(
+      int storeHouseIndex) async {
+    final current = _multiRepoConfig;
+    if (current == null) throw RangeError('无效的仓库索引: $storeHouseIndex');
+    final sh = current.storeHouses[storeHouseIndex];
+    final cached = _inspections[sh.url];
+    if (cached != null) return cached;
+    final id = _operation;
+    final inspected = await _subscriptionLoader.inspectStoreHouse(sh);
+    if (id == _operation &&
+        identical(current, _multiRepoConfig) &&
+        (inspected.hasRoutes || inspected.directResult?.usable == true)) {
+      _inspections[sh.url] = inspected;
+    }
+    return inspected;
+  }
+
+  // Keep the intent alive even when the dialog closes during inspection.
+  Future<StoreHouseInspectionResult> openStoreHouse(int index) async {
+    final sh = _multiRepoConfig!.storeHouses[index];
+    final id = _beginSelection(busy: true);
+    try {
+      final inspected = await inspectStoreHouse(index);
+      if (id != _operation) {
+        return StoreHouseInspectionResult(
+            storeHouse: sh, directResult: _obsolete);
+      }
+      if (inspected.hasRoutes) return inspected;
+      final result = await _select(
+          () async => _warehouseResult(
+              index,
+              inspected.directResult ??
+                  const SubscriptionImportResult(warnings: ['该仓库未包含有效站源'])),
+          operation: id);
+      return StoreHouseInspectionResult(storeHouse: sh, directResult: result);
+    } catch (_) {
+      if (id == _operation) rethrow;
+      return StoreHouseInspectionResult(storeHouse: sh, directResult: _obsolete);
+    } finally {
+      if (id == _operation && _isSwitchingRepo) {
+        _isSwitchingRepo = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  SubscriptionImportResult _warehouseResult(
+      int index, SubscriptionImportResult result) {
+    final current = _multiRepoConfig!;
+    final sh = current.storeHouses[index];
+    return result.withSelection(result.usable
+        ? current.copyWith(
+            activeStoreHouseIndex: index,
+            activeStoreHouseName: sh.name,
+            activeStoreHouseUrl: sh.url,
+            routes: const [],
+            activeRouteIndex: -1,
+            activeRouteName: '',
+            activeRouteUrl: '',
+          )
+        : current);
+  }
+
+  Future<SubscriptionImportResult> switchStoreHouse(
+    int storeHouseIndex, {
+    int? preferredRouteIndex,
+  }) =>
+      _select(() async {
+        final id = _operation;
+        final inspected = await inspectStoreHouse(storeHouseIndex);
+        if (id != _operation) return _obsolete;
+        final routes = inspected.routes;
+        if (routes.isEmpty) {
+          return _warehouseResult(
+              storeHouseIndex,
+              inspected.directResult ??
+                  const SubscriptionImportResult(warnings: ['该仓库未包含有效站源']));
+        }
+        final warnings = <String>[];
+        var skipped = 0;
+        var skippedPython = 0;
+        if (preferredRouteIndex != null) {
+          RangeError.checkValidIndex(preferredRouteIndex, routes);
+        }
+        final indices = preferredRouteIndex == null
+            ? Iterable<int>.generate(routes.length)
+            : [preferredRouteIndex];
+        for (final index in indices) {
+          final route = routes[index];
+          try {
+            final result =
+                await _loadRoute(route, index, routes, storeHouseIndex);
+            if (id != _operation) return _obsolete;
+            if (result.usable) {
+              return result.withSelection(result.multiRepo,
+                  messages: [...warnings, ...result.warnings],
+                  skippedPython: skippedPython + result.skippedPythonCount);
+            }
+            skipped += result.skippedJarCount;
+            skippedPython += result.skippedPythonCount;
+            warnings.addAll(result.warnings);
+          } on Exception catch (e) {
+            if (id != _operation) return _obsolete;
+            warnings.add(
+                '线路「${route.name}」加载失败：${HttpClient.redactCredentialsInText('$e')}');
+          }
+        }
+        return SubscriptionImportResult(
+            warnings: warnings,
+            skippedJarCount: skipped,
+            skippedPythonCount: skippedPython,
+            multiRepo: _multiRepoConfig);
+      });
+
+  Future<SubscriptionImportResult> _loadRoute(RepoRouteItem route, int index,
+      List<RepoRouteItem> routes, int warehouse) async {
+    final current = _multiRepoConfig!;
+    final sh = warehouse >= 0 ? current.storeHouses[warehouse] : null;
+    final loaded = await _subscriptionLoader.loadFromUrl(route.url,
+        depth: sh == null ? 1 : 2);
+    if (!loaded.usable) return loaded.withSelection(current);
+    return loaded.withSelection(current.copyWith(
+      activeStoreHouseIndex: warehouse,
+      activeStoreHouseName: sh?.name ?? '',
+      activeStoreHouseUrl: sh?.url ?? '',
+      routes: routes,
+      activeRouteIndex: index,
+      activeRouteName: route.name,
+      activeRouteUrl: route.url,
+    ));
+  }
+
+  Future<SubscriptionImportResult> switchRepoRoute(
+    RepoRouteItem route, {
+    int? routeIndex,
+    StoreHouseItem? storeHouse,
+    int? storeHouseIndex,
+    List<RepoRouteItem>? routesOverride,
+  }) =>
+      _select(() {
+        final current = _multiRepoConfig;
+        if (current == null) throw StateError('当前不是多仓订阅，无法切换线路');
+        final routes = routesOverride ?? current.routes;
+        final index = routeIndex != null &&
+                routeIndex >= 0 &&
+                routes.elementAtOrNull(routeIndex)?.url == route.url
+            ? routeIndex
+            : routes.indexWhere((r) => r.url == route.url);
+        if (index < 0) throw StateError('线路清单已变更，请重新选择');
+        final warehouse = storeHouse == null
+            ? storeHouseIndex ?? current.activeStoreHouseIndex
+            : current.storeHouses.indexWhere((s) => s.url == storeHouse.url);
+        if (storeHouse != null && warehouse < 0) {
+          throw StateError('仓库清单已变更，请重新选择');
+        }
+        return _loadRoute(route, index, routes, warehouse);
+      });
+
   Future<void> applySubscriptionResult(
     SubscriptionImportResult result, {
     String? subscriptionUrl,
-  }) =>
-      _applyImportResult(result, subscriptionUrl: subscriptionUrl);
+    bool activateFirstSite = false,
+    bool updateMultiRepo = false,
+  }) {
+    _beginSelection();
+    return _applyImportResult(result,
+        subscriptionUrl: subscriptionUrl,
+        activateFirstSite: activateFirstSite,
+        updateMultiRepo: updateMultiRepo);
+  }
 
-  /// Merges updated built-in sites/lives during app upgrades while preserving
-  /// the user's current `activeSiteKey` and any custom sites/lives.
   Future<void> applyMergedBuiltinSubscription({
     required List<SiteConfig> sites,
     List<LiveSourceConfig>? lives,
     String? subscriptionUrl,
-  }) async {
-    if (subscriptionUrl != null && subscriptionUrl.trim().isNotEmpty) {
-      await storage.setSubscriptionUrl(subscriptionUrl.trim());
-    }
-    if (sites.isNotEmpty) {
-      _sites = _sortSitesByOrder(
-        sites
-            .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
-            .toList(),
-      );
-      await storage.saveSites(_sites);
-      if (_activeSiteKey.isEmpty ||
-          DoubanDiscoveryEngine.isDoubanSiteKey(_activeSiteKey) ||
-          !_sites.any((s) => s.key == _activeSiteKey)) {
-        _activeSiteKey = _preferredDefaultSiteKey();
-        await storage.setActiveSiteKey(_activeSiteKey);
-      }
-    }
-    if (lives != null && lives.isNotEmpty) {
-      _liveSources = lives;
-      _liveSourcesRevision++;
-      await storage.saveLiveSources(_liveSources);
-    }
-    notifyListeners();
-  }
+  }) =>
+      _applyImportResult(
+          SubscriptionImportResult(sites: sites, lives: lives ?? const []),
+          subscriptionUrl: subscriptionUrl,
+          builtin: true);
 
   /// Adds or replaces a single custom site manually.
   Future<void> addCustomSite(SiteConfig site) async {
+    if (_sites.isNotEmpty && mapEquals(_sites.first.toJson(), site.toJson())) {
+      return;
+    }
     final updated = List<SiteConfig>.from(_sites)
       ..removeWhere((s) => s.key == site.key);
     updated.insert(0, site);
-    _sites = updated;
-    await storage.saveSites(_sites);
-    if (_activeSiteKey.isEmpty) {
+    _beginSelection();
+    final old = activeSourceId;
+    _sites = List.unmodifiable(updated);
+    _catalogChanged();
+    if (DoubanDiscoveryEngine.isDoubanSiteKey(_activeSiteKey) ||
+        _activeSiteKey.isEmpty) {
       _activeSiteKey = site.key;
-      await storage.setActiveSiteKey(_activeSiteKey);
     }
-    notifyListeners();
+    if (old != activeSourceId) _resetHome();
+    await _publish(
+        cleanup: _catvodJsEngine.stopUnusedCatPawBundles(
+            keepBundleUrls: _extractCatPawBundleUrls(_sites)));
   }
 
   Future<void> addCustomLiveSource(LiveSourceConfig source) async {
@@ -259,11 +539,8 @@ class SourceManager extends ChangeNotifier {
     } else {
       updated.add(normalized);
     }
-    _liveSources = updated;
     _lastImportedLiveUrl = normalized.url;
-    _liveSourcesRevision++;
-    await storage.saveLiveSources(_liveSources);
-    notifyListeners();
+    if (_replaceLives(updated)) await _publish();
   }
 
   /// Fetches and validates a remote M3U / TXT live playlist [url] BEFORE
@@ -384,32 +661,28 @@ class SourceManager extends ChangeNotifier {
   Future<void> removeSite(String siteKey) async {
     final updated = List<SiteConfig>.from(_sites)
       ..removeWhere((s) => s.key == siteKey);
-    _sites = updated;
-    await storage.saveSites(_sites);
+    if (updated.length == _sites.length) return;
+    _beginSelection();
+    _sites = List.unmodifiable(updated);
+    _catalogChanged();
     if (_activeSiteKey == siteKey) {
-      _activeSiteKey = _sites.isNotEmpty ? _sites.first.key : '';
-      await storage.setActiveSiteKey(_activeSiteKey);
-      _homeData = _activeSiteKey.isNotEmpty
-          ? (await storage.readHomeSnapshot(_activeSiteKey) ??
-              const HomePageData())
-          : const HomePageData();
+      _activeSiteKey =
+          _sites.isNotEmpty ? _sites.first.key : DoubanDiscoveryEngine.siteKey;
+      _resetHome();
     }
-    notifyListeners();
+    await _publish(
+        cleanup: _catvodJsEngine.stopUnusedCatPawBundles(
+            keepBundleUrls: _extractCatPawBundleUrls(_sites)));
   }
 
   Future<void> removeLiveSource(String url) async {
     final updated = List<LiveSourceConfig>.from(_liveSources)
       ..removeWhere((l) => l.url == url);
-    _liveSources = updated;
-    if (_lastImportedLiveUrl == url) {
-      _lastImportedLiveUrl = '';
-    }
-    _liveSourcesRevision++;
-    await storage.saveLiveSources(_liveSources);
+    if (!_replaceLives(updated)) return;
+    await _publish();
     if (StorageService.isLocalLiveSourceUrl(url)) {
       await storage.deleteLocalLivePlaylist(url);
     }
-    notifyListeners();
   }
 
   /// Suggests Chinese movie/TV titles for Pinyin-initial queries (e.g. `QYN`),
@@ -456,62 +729,81 @@ class SourceManager extends ChangeNotifier {
 
   Future<void> setActiveSite(String siteKey, {bool refreshHome = true}) async {
     if (siteKey == _activeSiteKey && !_homeData.isEmpty && !refreshHome) return;
+    _beginSelection();
     _activeSiteKey = siteKey;
-    await storage.setActiveSiteKey(siteKey);
-
-    final cached = await storage.readHomeSnapshot(siteKey);
-    _homeData = cached ?? const HomePageData();
-    _homeError = '';
-    notifyListeners();
-
-    if (refreshHome) {
-      await loadHome(forceRefresh: true);
-    }
-  }
-
-  /// Stale-While-Revalidate home loader: immediately surfaces cached snapshot,
-  /// then asynchronously fetches fresh catalog data and updates the snapshot.
-  Future<HomePageData> loadHome({bool forceRefresh = false}) async {
-    final site = activeSite;
-    if (site == null) {
-      _homeData = const HomePageData();
-      _homeError = '';
-      notifyListeners();
-      return _homeData;
-    }
-
-    if (!forceRefresh && _homeData.isEmpty) {
-      final cached = await storage.readHomeSnapshot(site.key);
-      if (cached != null && !cached.isEmpty) {
-        _homeData = cached;
+    _resetHome();
+    final request = _homeRequest;
+    final site = activeSite!;
+    final persisted = _publish();
+    final cached = await _cachedHome(site);
+    if (request == _homeRequest && site.sourceId == activeSourceId) {
+      if (cached != null) _homeData = cached;
+      if (refreshHome) {
+        await loadHome(forceRefresh: true);
+      } else if (cached != null) {
         notifyListeners();
       }
     }
+    await persisted;
+  }
 
+  void _resetHome() {
+    _homeRequest++;
+    _isLoadingHome = false;
+    _homeData = const HomePageData();
+    _homeError = '';
+  }
+
+  String? _owner(SiteConfig site) =>
+      DoubanDiscoveryEngine.isDoubanSiteKey(site.key) ? null : site.sourceId;
+
+  Future<HomePageData?> _cachedHome(SiteConfig site) =>
+      storage.readHomeSnapshot(site.key, sourceId: _owner(site));
+
+  Future<HomePageData> loadHome({bool forceRefresh = false}) async {
+    final site = activeSite!;
+    final request = ++_homeRequest;
+    final source = site.sourceId;
+    bool current() => request == _homeRequest && source == activeSourceId;
     _isLoadingHome = true;
     _homeError = '';
     notifyListeners();
-
     try {
+      if (!forceRefresh && _homeData.isEmpty) {
+        final cached = await _cachedHome(site);
+        if (!current()) return _homeData;
+        if (cached != null && !cached.isEmpty) {
+          _homeData = cached;
+          notifyListeners();
+        }
+      }
       final HomePageData fresh;
       if (DoubanDiscoveryEngine.isDoubanSiteKey(site.key)) {
         fresh = await _doubanDiscovery.fetchHome();
+      } else if (site.type == SiteType.catvodJs) {
+        fresh = await _catvodJsEngine.fetchHome(site);
       } else if (site.type == SiteType.panHtml) {
         fresh = await _panSiteEngine.fetchHome(site);
       } else {
         fresh = await _cmsEngine.fetchHome(site);
       }
-      if (!fresh.isEmpty) {
+      if (current() && !fresh.isEmpty) {
         _homeData = fresh;
-        await storage.writeHomeSnapshot(site.key, fresh);
+        await storage.writeHomeSnapshot(site.key, fresh,
+            sourceId: _owner(site));
       }
       return _homeData;
     } catch (e) {
-      _homeError = '加载站源「${site.name}」首页失败: $e';
+      if (current()) {
+        _homeError =
+            '加载站源「${site.name}」首页失败: ${HttpClient.redactCredentialsInText('$e')}';
+      }
       return _homeData;
     } finally {
-      _isLoadingHome = false;
-      notifyListeners();
+      if (current()) {
+        _isLoadingHome = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -521,6 +813,28 @@ class SourceManager extends ChangeNotifier {
   }) async {
     final site = siteOverride ?? activeSite;
     if (site == null) return BrowseFilterSelection.defaultGroups;
+    if (site.type == SiteType.catvodJs &&
+        !DoubanDiscoveryEngine.isDoubanSiteKey(site.key)) {
+      final groups = _catvodJsEngine.getCategoryFilters(site.key, category.typeId);
+      if (groups.isNotEmpty) return groups;
+      if (category.filters.isNotEmpty) {
+        return [
+          for (final entry in category.filters.entries)
+            BrowseFilterGroup(
+              key: entry.key,
+              label: entry.key,
+              options: [
+                for (final opt in entry.value)
+                  BrowseFilterOption(
+                    label: opt['n'] ?? opt['name'] ?? '',
+                    value: opt['v'] ?? opt['value'] ?? '',
+                  ),
+              ],
+            ),
+        ];
+      }
+      return BrowseFilterSelection.defaultGroups;
+    }
     if (site.type == SiteType.panHtml &&
         !DoubanDiscoveryEngine.isDoubanSiteKey(site.key)) {
       return _panSiteEngine.fetchCategoryFilters(
@@ -542,6 +856,14 @@ class SourceManager extends ChangeNotifier {
     if (site == null) return const [];
     if (DoubanDiscoveryEngine.isDoubanSiteKey(site.key)) {
       return _doubanDiscovery.fetchCategory(
+        typeId,
+        page: page,
+        filters: filters,
+      );
+    }
+    if (site.type == SiteType.catvodJs) {
+      return _catvodJsEngine.fetchCategory(
+        site,
         typeId,
         page: page,
         filters: filters,
@@ -573,11 +895,19 @@ class SourceManager extends ChangeNotifier {
     final site = _findSiteByKey(item.siteKey);
     VodItem detailed = item;
     if (site != null) {
-      final fetched = site.type == SiteType.panHtml
-          ? await _panSiteEngine.fetchDetail(site, item.id)
-          : await _cmsEngine.fetchDetail(site, item.id);
+      final fetched = switch (site.type) {
+        SiteType.catvodJs => await _catvodJsEngine.fetchDetail(
+          site,
+          item.id,
+          fallbackTitle: item.title,
+        ),
+        SiteType.panHtml => await _panSiteEngine.fetchDetail(site, item.id),
+        SiteType.cmsJson || SiteType.cmsXml =>
+          await _cmsEngine.fetchDetail(site, item.id),
+      };
       if (fetched != null) {
         detailed = fetched.copyWith(
+          title: fetched.title.isNotEmpty ? fetched.title : item.title,
           posterUrl:
               fetched.posterUrl.isNotEmpty ? fetched.posterUrl : item.posterUrl,
           remarks: fetched.remarks.isNotEmpty ? fetched.remarks : item.remarks,
@@ -611,7 +941,103 @@ class SourceManager extends ChangeNotifier {
     return detailed.copyWith(playSources: expandedSources);
   }
 
-  Future<PlayableStream> resolveEpisodeStream(PlayEpisode episode) {
+  static const List<String> _cloudDriveDirectHostSuffixes = [
+    'quark.cn',
+    'uc.cn',
+    'ucweb.com',
+    'baidupcs.com',
+    'pcs.baidu.com',
+    'pan.baidu.com',
+    'aliyundrive.com',
+    'alipan.com',
+  ];
+
+  /// Returns `true` when [url] points directly to a known domestic cloud-drive
+  /// download/CDN host (e.g. `*.pds.quark.cn`, `drive.uc.cn`, `*.pcs.baidu.com`)
+  /// returned directly by a CatVod spider so it is automatically accelerated
+  /// through [LocalStreamProxy] instead of single-connection `libmpv` direct.
+  static bool isCloudDriveDirectStreamUrl(String url) {
+    final uri = Uri.tryParse(url.trim());
+    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+      return false;
+    }
+    final host = uri.host.trim().toLowerCase();
+    if (host.isEmpty) return false;
+    for (final suffix in _cloudDriveDirectHostSuffixes) {
+      if (host == suffix || host.endsWith('.$suffix')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  Future<PlayableStream> resolveEpisodeStream(
+    PlayEpisode episode, {
+    String? siteKey,
+    String? playFlag,
+  }) async {
+    final unwrappedUrl = CmsSourceEngine.unwrapPushUrl(episode.url);
+    final directPan = PanResolver.parsePanUrl(
+      unwrappedUrl,
+      fallbackPasscode: episode.passcode,
+    );
+    if (directPan != null) {
+      return _panResolver.resolvePlayableStream(
+        episode.copyWith(
+          url: directPan.canonicalUrl,
+          passcode: directPan.passcode,
+          panProvider: directPan.provider.id,
+        ),
+      );
+    }
+
+    final effectiveSiteKey =
+        (siteKey != null && siteKey.trim().isNotEmpty) ? siteKey.trim() : episode.siteKey;
+    final site = effectiveSiteKey.isNotEmpty ? _findSiteByKey(effectiveSiteKey) : null;
+    if (site != null && site.type == SiteType.catvodJs) {
+      final effectiveFlag =
+          (playFlag != null && playFlag.trim().isNotEmpty) ? playFlag.trim() : episode.playFlag;
+      final playRes = await _catvodJsEngine.resolvePlay(
+        site,
+        flag: effectiveFlag,
+        id: unwrappedUrl,
+      );
+      final resolvedPan = PanResolver.parsePanUrl(
+        playRes.url,
+        fallbackPasscode: episode.passcode,
+      );
+      if (resolvedPan != null) {
+        return _panResolver.resolvePlayableStream(
+          PlayEpisode(
+            name: episode.name,
+            url: resolvedPan.canonicalUrl,
+            passcode: resolvedPan.passcode,
+            panProvider: resolvedPan.provider.id,
+            siteKey: site.key,
+            playFlag: effectiveFlag,
+          ),
+        );
+      }
+      if (playRes.url.isNotEmpty) {
+        final directCloudStream = isCloudDriveDirectStreamUrl(playRes.url);
+        final enrichedVariants = playRes.variants
+            .map(
+              (v) => (v.useLocalProxy || isCloudDriveDirectStreamUrl(v.url))
+                  ? (v.useLocalProxy ? v : v.copyWith(useLocalProxy: true))
+                  : v,
+            )
+            .toList();
+        return PlayableStream(
+          url: playRes.url,
+          headers: playRes.headers,
+          title: episode.name,
+          variants: enrichedVariants,
+          subtitles: playRes.subtitles,
+          useLocalProxy: directCloudStream,
+        );
+      }
+    }
+
     return _panResolver.resolvePlayableStream(episode);
   }
 
@@ -632,8 +1058,14 @@ class SourceManager extends ChangeNotifier {
     int concurrency = 4,
     List<SiteConfig>? sitesOverride,
   }) {
+    return SearchPosterIndex().search(this, keyword,
+        concurrency: concurrency, sitesOverride: sitesOverride);
+  }
+
+  Stream<SearchChunk> _search(String keyword, SearchPosterIndex posters,
+      int concurrency, List<SiteConfig>? sitesOverride) {
     final kw = keyword.trim();
-    if (kw.isEmpty) {
+    if (kw.isEmpty || concurrency < 1) {
       return const Stream<SearchChunk>.empty();
     }
 
@@ -654,124 +1086,100 @@ class SourceManager extends ChangeNotifier {
       return const Stream<SearchChunk>.empty();
     }
 
+    final wogg = Queue<SiteConfig>();
+    final pan = Queue<SiteConfig>();
+    final normal = Queue<SiteConfig>();
+    for (final site in candidates) {
+      if (isWoggPrioritySite(siteName: site.name, siteKey: site.key)) {
+        wogg.add(site);
+      } else {
+        (isPanPrioritySite(site) ? pan : normal).add(site);
+      }
+    }
+    // With two slots, keep one open for an instant-play site even when
+    // cloud sources are pinned first in the results.
+    final groups = preferPanFirst && concurrency != 2
+        ? [wogg, pan, normal]
+        : [wogg, normal, pan];
+    var turn = 0;
+    SiteConfig? nextSite() {
+      for (var i = 0; i < groups.length; i++) {
+        final group = groups[turn++ % groups.length];
+        if (group.isNotEmpty) return group.removeFirst();
+      }
+      return null;
+    }
+
     final controller = StreamController<SearchChunk>();
-    var cancelled = false;
-    controller.onCancel = () {
-      cancelled = true;
-    };
+    final active = <SearchRequest>{};
+    void stop() {
+      _searches.remove(stop);
+      for (final request in active) {
+        request.cancel();
+      }
+      controller.close();
+    }
 
-    () async {
-      // Smart search priority:
-      // - Top-priority pan directory sites (e.g. wogg/玩偶) ALWAYS run at t=0
-      //   regardless of whether cloud-drive Cookie is bound.
-      // - Bound Quark/UC -> remaining 4K cloud-drive sites before CMS
-      // - Unbound -> instant-play CMS sites alongside wogg, then remaining pan
-      final woggSites = candidates
-          .where((s) => isWoggPrioritySite(siteName: s.name, siteKey: s.key))
-          .toList();
-      final otherPanSites = candidates
-          .where(
-            (s) =>
-                isPanPrioritySite(s) &&
-                !isWoggPrioritySite(siteName: s.name, siteKey: s.key),
-          )
-          .toList();
-      final normalSites = candidates.where((s) => !isPanPrioritySite(s)).toList();
-
-      final sharedPostersByTitle = <String, String>{};
-
-      Future<void> runBatch(
-        List<SiteConfig> batch,
-        bool isPan, {
-        int? batchConcurrency,
-      }) async {
-        if (batch.isEmpty || cancelled) return;
-        final cap = batchConcurrency ?? concurrency;
-        var nextIndex = 0;
-        final workerCount = cap < batch.length ? cap : batch.length;
-
-        Future<void> worker() async {
-          while (!cancelled) {
-            if (nextIndex >= batch.length) return;
-            final site = batch[nextIndex++];
-            try {
-              final rawItems = await (site.type == SiteType.panHtml
-                      ? _panSiteEngine.search(site, kw)
-                      : _cmsEngine.search(site, kw))
-                  .timeout(const Duration(seconds: 10));
-              final items = backfillMissingPostersInItems(
-                rawItems,
-                externalPosters: sharedPostersByTitle,
-              );
-              for (final item in items) {
-                final key = posterLookupKey(item.title);
-                final sanitized = PosterUrlSanitizer.sanitize(item.posterUrl);
-                if (key.isEmpty || sanitized.isEmpty) continue;
-                final existing = sharedPostersByTitle[key];
-                if (existing == null ||
-                    _posterQualityScore(sanitized) >
-                        _posterQualityScore(existing)) {
-                  sharedPostersByTitle[key] = sanitized;
-                }
-              }
-              if (!cancelled && !controller.isClosed) {
-                controller.add(
-                  SearchChunk(
-                    siteKey: site.key,
-                    siteName: site.name,
-                    isPanSite: isPan,
-                    items: items,
-                    completed: false,
-                  ),
-                );
-              }
-            } catch (e) {
-              if (!cancelled && !controller.isClosed) {
-                controller.add(
-                  SearchChunk(
-                    siteKey: site.key,
-                    siteName: site.name,
-                    isPanSite: isPan,
-                    items: const [],
-                    completed: false,
-                    error: e.toString(),
-                  ),
-                );
-              }
-            }
-          }
+    Future<void> worker() async {
+      while (!controller.isClosed) {
+        final site = nextSite();
+        if (site == null) return;
+        final request = SearchRequest();
+        active.add(request);
+        final isPan = isPanPrioritySite(site) ||
+            isWoggPrioritySite(siteName: site.name, siteKey: site.key);
+        try {
+          final raw = await request.run(
+              () => switch (site.type) {
+                    SiteType.catvodJs => _catvodJsEngine.search(site, kw),
+                    SiteType.panHtml => _panSiteEngine.search(site, kw),
+                    SiteType.cmsJson ||
+                    SiteType.cmsXml =>
+                      _cmsEngine.search(site, kw),
+                  },
+              shared: site.type == SiteType.catvodJs);
+          if (controller.isClosed) return;
+          controller.add(SearchChunk(
+            siteKey: site.key,
+            siteName: site.name,
+            isPanSite: isPan,
+            items: posters.add(raw),
+          ));
+        } catch (e) {
+          if (controller.isClosed) return;
+          controller.add(SearchChunk(
+            siteKey: site.key,
+            siteName: site.name,
+            isPanSite: isPan,
+            error: e.toString(),
+          ));
+        } finally {
+          active.remove(request);
         }
-
-        await Future.wait(List.generate(workerCount, (_) => worker()));
       }
+    }
 
-      // Run woggSites, otherPanSites, and normalSites concurrently so slow/dead
-      // pan mirrors NEVER starve fast CMS sites at "已聚合 0 条 · 0 站". The UI
-      // sorts emitted chunks via sortSearchChunks() to keep 玩偶哥哥 4K pinned #1.
-      await Future.wait([
-        runBatch(woggSites, true, batchConcurrency: woggSites.length),
-        runBatch(
-          otherPanSites,
-          true,
-          batchConcurrency: preferPanFirst ? 3 : 2,
-        ),
-        runBatch(normalSites, false, batchConcurrency: concurrency),
-      ]);
-
-      if (!cancelled && !controller.isClosed) {
-        controller.add(
-          const SearchChunk(
-            siteKey: '',
-            siteName: '',
-            isPanSite: false,
-            items: [],
-            completed: true,
-          ),
-        );
-        await controller.close();
-      }
-    }();
-
+    final revision = _catalogRevision;
+    controller.onListen = () async {
+      if (_disposed || revision != _catalogRevision) return stop();
+      _searches.add(stop);
+      await Future.wait(List.generate(
+        concurrency.clamp(1, candidates.length),
+        (_) => worker(),
+      ));
+      if (controller.isClosed) return;
+      _searches.remove(stop);
+      controller.add(const SearchChunk(
+        siteKey: '',
+        siteName: '',
+        isPanSite: false,
+        completed: true,
+      ));
+      await controller.close();
+    };
+    controller.onCancel = () {
+      if (!controller.isClosed) stop();
+    };
     return controller.stream;
   }
 
@@ -969,57 +1377,181 @@ class SourceManager extends ChangeNotifier {
         TitleCleaner.isPanPreferredSite(site.name, site.key);
   }
 
-  Future<void> _applyImportResult(
+  static bool _isUtilityOnlySite(SiteConfig site) {
+    final low = '${site.key} ${site.name}'.toLowerCase();
+    return low.contains('baseset') ||
+        low.contains('配置') ||
+        low.contains('update_date') ||
+        low.contains('gengxin') ||
+        low.contains('日期') ||
+        low.contains('qrcode') ||
+        low.contains('webdav');
+  }
+
+  static SiteConfig _pickInitialActiveSite(List<SiteConfig> sites) {
+    final enabled = sites.where((s) => s.enabled).toList();
+    final pool = enabled.isNotEmpty ? enabled : sites;
+    for (final s in pool) {
+      if (s.type != SiteType.panHtml && !_isUtilityOnlySite(s)) return s;
+    }
+    for (final s in pool) {
+      if (!_isUtilityOnlySite(s)) return s;
+    }
+    return pool.first;
+  }
+
+  Future<void> clearSubscription() async {
+    _beginSelection();
+    if (_sites.isNotEmpty) _catalogChanged();
+    _sites = const [];
+    _multiRepoConfig = null;
+    _inspections.clear();
+    _subscriptionUrl = '';
+    _activeSiteKey = DoubanDiscoveryEngine.siteKey;
+    _resetHome();
+    await _publish(cleanup: _catvodJsEngine.clearCache());
+  }
+
+  static Set<String> _extractCatPawBundleUrls(Iterable<SiteConfig> sites) {
+    final out = <String>{};
+    for (final s in sites) {
+      final parsed = CatPawBundleHost.parseBundleSiteUrl(s.apiUrl);
+      if (parsed != null) {
+        out.add(parsed.bundleUrl);
+      }
+    }
+    return out;
+  }
+
+  _CatalogSnapshot get _snapshot => (
+        url: _subscriptionUrl,
+        manifest: _multiRepoConfig,
+        sites: _sites,
+        lives: _liveSources,
+        activeKey: _activeSiteKey
+      );
+  _CatalogSnapshot? _written, _pending;
+  Future<void>? _writing;
+
+  Future<void> _drainWrites() async {
+    try {
+      while (_pending != null) {
+        final next = _pending!;
+        _pending = null;
+        final last = _written;
+        await Future.wait([
+          if (last?.url != next.url) storage.setSubscriptionUrl(next.url),
+          if (last?.manifest != next.manifest)
+            storage.saveMultiRepoConfig(next.manifest),
+          if (last?.sites != next.sites) storage.saveSites(next.sites),
+          if (last?.lives != next.lives) storage.saveLiveSources(next.lives),
+          if (last?.activeKey != next.activeKey)
+            storage.setActiveSiteKey(next.activeKey),
+        ]);
+        _written = next;
+      }
+    } finally {
+      _writing = null;
+    }
+  }
+
+  Future<void> _publish(
+      {Future<void>? cleanup, bool scheduleHome = false}) async {
+    _pending = _snapshot;
+    final persisted = _writing ??= _drainWrites();
+    if (scheduleHome) {
+      // loadHome publishes the new catalog and loading state together.
+      unawaited(loadHome(forceRefresh: true));
+    } else {
+      notifyListeners();
+    }
+    if (cleanup == null) return persisted;
+    await Future.wait([persisted, cleanup]);
+  }
+
+  bool _replaceLives(List<LiveSourceConfig> next) {
+    if (_liveSources.length == next.length &&
+        !next.asMap().entries.any((e) =>
+            _liveSources[e.key].url != e.value.url ||
+            _liveSources[e.key].name != e.value.name)) {
+      return false;
+    }
+    _liveSources = List.unmodifiable(next);
+    _liveSourcesRevision++;
+    if (!_liveSources.any((l) => l.url == _lastImportedLiveUrl)) {
+      _lastImportedLiveUrl = '';
+    }
+    return true;
+  }
+
+  Future<SubscriptionImportResult> _applyImportResult(
     SubscriptionImportResult result, {
     String? subscriptionUrl,
+    bool activateFirstSite = false,
+    bool updateMultiRepo = false,
+    bool scheduleHome = false,
+    bool builtin = false,
   }) async {
-    if (subscriptionUrl != null && subscriptionUrl.trim().isNotEmpty) {
-      await storage.setSubscriptionUrl(subscriptionUrl.trim());
+    final oldSource = activeSourceId;
+    final selection = result.multiRepo;
+    if (subscriptionUrl != null) {
+      _subscriptionUrl = HttpClient.normalizeUrl(subscriptionUrl);
     }
-    if (result.sites.isNotEmpty) {
-      _sites = _sortSitesByOrder(
-        result.sites
-            .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
-            .toList(),
-      );
-      await storage.saveSites(_sites);
-      if (_activeSiteKey.isEmpty ||
+    if (updateMultiRepo) {
+      _inspections.clear();
+      _multiRepoConfig = _freezeManifest(selection);
+    }
+    Future<void>? cleanup;
+    final next = _sortSitesByOrder([
+      for (final site in result.sites)
+        if (!DoubanDiscoveryEngine.isDoubanSiteKey(site.key))
+          if (builtin || !updateMultiRepo)
+            site
+          else
+            site.copyWith(
+                warehouseUrl: selection == null
+                    ? ''
+                    : selection.hasStoreHouses
+                        ? selection.activeStoreHouseUrl
+                        : selection.rootUrl,
+                routeUrl: selection?.activeRouteUrl ?? _subscriptionUrl),
+    ]);
+    if (next.isNotEmpty) {
+      if (next.length != _sites.length ||
+          next.asMap().entries.any(
+              (e) => !mapEquals(e.value.toJson(), _sites[e.key].toJson()))) {
+        _sites = List.unmodifiable(next);
+        _catalogChanged();
+      }
+      final keep = _extractCatPawBundleUrls(_sites);
+      cleanup = builtin
+          ? _catvodJsEngine.stopUnusedCatPawBundles(keepBundleUrls: keep)
+          : _catvodJsEngine.clearCache(keepBundleUrls: keep);
+      if (activateFirstSite ||
+          _activeSiteKey.isEmpty ||
           DoubanDiscoveryEngine.isDoubanSiteKey(_activeSiteKey) ||
           !_sites.any((s) => s.key == _activeSiteKey)) {
-        _activeSiteKey = _preferredDefaultSiteKey();
-        await storage.setActiveSiteKey(_activeSiteKey);
+        _activeSiteKey = _pickInitialActiveSite(_sites).key;
       }
+      if (oldSource != activeSourceId) _resetHome();
     }
-    if (result.lives.isNotEmpty) {
-      final previousLiveUrls = _liveSources.map((l) => l.url).toList();
-      final nextLiveUrls = result.lives.map((l) => l.url).toSet();
-      _liveSources = result.lives;
-      if (_lastImportedLiveUrl.isNotEmpty &&
-          !nextLiveUrls.contains(_lastImportedLiveUrl)) {
-        _lastImportedLiveUrl = '';
-      }
-      _liveSourcesRevision++;
-      await storage.saveLiveSources(_liveSources);
-      for (final oldUrl in previousLiveUrls) {
-        if (StorageService.isLocalLiveSourceUrl(oldUrl) &&
-            !nextLiveUrls.contains(oldUrl)) {
-          await storage.deleteLocalLivePlaylist(oldUrl);
+    final previous = _liveSources;
+    final changed = result.lives.isNotEmpty && _replaceLives(result.lives);
+    await _publish(
+        cleanup: cleanup,
+        scheduleHome: scheduleHome && next.isNotEmpty);
+    if (changed) {
+      final retained = _liveSources.map((l) => l.url).toSet();
+      for (final live in previous) {
+        if (StorageService.isLocalLiveSourceUrl(live.url) &&
+            !retained.contains(live.url)) {
+          await storage.deleteLocalLivePlaylist(live.url);
         }
       }
     }
-    notifyListeners();
-  }
-
-  String _preferredDefaultSiteKey() {
-    for (final s in _sites) {
-      if (s.enabled && s.type != SiteType.panHtml) {
-        return s.key;
-      }
-    }
-    for (final s in _sites) {
-      if (s.enabled) return s.key;
-    }
-    return _sites.isNotEmpty ? _sites.first.key : DoubanDiscoveryEngine.siteKey;
+    return next.length == result.sites.length
+        ? result
+        : result.withSelection(selection, effectiveSites: next);
   }
 
   SiteConfig? _findSiteByKey(String key) {
@@ -1053,5 +1585,121 @@ class SourceManager extends ChangeNotifier {
       return a.order.compareTo(b.order);
     });
     return copy;
+  }
+}
+
+/// Positions are stable within a site even when another group takes priority.
+typedef _PosterSlot = ({List<VodItem> items, int index, String key});
+
+class SearchPosterIndex {
+  final _keys = <String, String>{};
+  final _best = <String, String>{};
+  final _choices = <String, Set<String>>{};
+  final _pending = <String, List<_PosterSlot>>{};
+  final _byUrl = <String, List<_PosterSlot>>{};
+  final _blocked = <String>{};
+
+  Stream<SearchChunk> search(SourceManager manager, String keyword,
+          {int concurrency = 4, List<SiteConfig>? sitesOverride}) =>
+      manager._search(keyword, this, concurrency, sitesOverride);
+
+  bool needsPoster(String key) => _pending.containsKey(key);
+
+  Iterable<MapEntry<String, VodItem>> get missing sync* {
+    for (final entry in _pending.entries) {
+      final slot = entry.value.first;
+      yield MapEntry(entry.key, slot.items[slot.index]);
+    }
+  }
+
+  List<VodItem> add(List<VodItem> raw) {
+    final items = raw.toList(growable: false);
+    final touched = <String>{};
+    for (var i = 0; i < items.length; i++) {
+      final item = items[i];
+      final key = _keys.putIfAbsent(
+          item.title, () => SourceManager.posterLookupKey(item.title));
+      final url = PosterUrlSanitizer.sanitize(item.posterUrl);
+      final slot = (items: items, index: i, key: key);
+      if (url.isNotEmpty && !_blocked.contains(url)) {
+        _register(key, url);
+        _assign(slot, url);
+      } else {
+        _assign(slot, '');
+      }
+      touched.add(key);
+    }
+    for (final key in touched) {
+      _fill(key);
+    }
+    return items;
+  }
+
+  void _assign(_PosterSlot slot, String url) {
+    final item = slot.items[slot.index];
+    if (url != item.posterUrl) {
+      slot.items[slot.index] = item.copyWith(posterUrl: url);
+    }
+    if (url.isNotEmpty) {
+      (_byUrl[url] ??= []).add(slot);
+    } else if (slot.key.isNotEmpty) {
+      (_pending[slot.key] ??= []).add(slot);
+    }
+  }
+
+  void _register(String key, String url) {
+    if (key.isEmpty) return;
+    (_choices[key] ??= {}).add(url);
+    _consider(key, url);
+  }
+
+  void _consider(String key, String url) {
+    final best = _best[key];
+    if (best == null ||
+        SourceManager._posterQualityScore(url) >
+            SourceManager._posterQualityScore(best)) {
+      _best[key] = url;
+    }
+  }
+
+  bool _fill(String key) {
+    final url = _best[key];
+    if (url == null) return false;
+    final waiting = _pending.remove(key);
+    if (waiting == null) return false;
+    for (final slot in waiting) {
+      _assign(slot, url);
+    }
+    return true;
+  }
+
+  bool supply(String key, String raw) {
+    final url = PosterUrlSanitizer.sanitize(raw);
+    if (url.isEmpty || _blocked.contains(url)) return false;
+    _register(key, url);
+    return _fill(key);
+  }
+
+  bool reject(String url) {
+    final affected = _byUrl.remove(url);
+    if (affected == null) return false;
+    _blocked.add(url);
+    final keys = <String>{};
+    for (final slot in affected) {
+      keys.add(slot.key);
+      _assign(slot, '');
+    }
+    for (final key in keys) {
+      final choices = _choices[key];
+      choices?.remove(url);
+      if (_best[key] == url) {
+        _best.remove(key);
+        for (final other in choices!) {
+          _consider(key, other);
+        }
+      }
+      _fill(key);
+    }
+    return true;
   }
 }

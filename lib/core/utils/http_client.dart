@@ -1,36 +1,80 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:io' as io;
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
+import 'package:dio/io.dart';
 
 import 'doh_resolver.dart';
 import 'gbk_decoder.dart';
 import 'json_comment_stripper.dart';
 
+/// Scope one site's async calls without changing engine signatures or
+/// cancelling other consumers of the same HTTP client.
+class SearchRequest {
+  final _token = CancelToken();
+  static SearchRequest? get current =>
+      Zone.current[SearchRequest] as SearchRequest?;
+
+  void cancel() => _token.cancel();
+
+  void check() {
+    final error = _token.cancelError;
+    if (error != null) throw error;
+  }
+
+  Future<T> run<T>(Future<T> Function() load, {bool shared = false}) {
+    // JS module initialization may serve unrelated callers. Cancel just
+    // this consumer's wait, without binding its token to shared work.
+    final result =
+        shared ? load() : runZoned(load, zoneValues: {SearchRequest: this});
+    return Future.any([
+      result,
+      _token.whenCancel.then<T>((error) => throw error),
+    ]).timeout(const Duration(seconds: 10), onTimeout: () {
+      cancel();
+      throw TimeoutException('搜索超时');
+    });
+  }
+}
+
 /// Unified cross-platform HTTP client built on [Dio] with generous timeouts,
-/// redirect support, standard mobile/desktop User-Agents, and lenient JSON
-/// decoding for servers that respond with `text/plain` or `text/html`.
+/// redirect support, standard mobile/desktop User-Agents, lenient JSON
+/// decoding, and automatic direct-bypass routing (`findProxy = DIRECT` + DoH
+/// domestic IP + physical NIC `sourceAddress`) for domestic cloud-drive APIs.
 class HttpClient {
   HttpClient({Dio? dio, DohResolver? dohResolver})
       : dohResolver = dohResolver ?? DohResolver(),
-        _dio = dio ??
-            Dio(
-              BaseOptions(
-                connectTimeout: const Duration(seconds: 12),
-                receiveTimeout: const Duration(seconds: 18),
-                sendTimeout: const Duration(seconds: 12),
-                followRedirects: true,
-                maxRedirects: 6,
-                responseType: ResponseType.plain,
-                headers: const {
-                  'User-Agent': desktopUserAgent,
-                  'Accept': 'application/json, text/plain, text/html, */*',
-                  'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-                },
-                validateStatus: (status) =>
-                    status != null && status >= 200 && status < 400,
-              ),
-            );
+        _dio = dio ?? _buildDefaultDio(dohResolver) {
+    if (dio == null) {
+      _dio.httpClientAdapter = IOHttpClientAdapter(
+        createHttpClient: () {
+          final client = io.HttpClient();
+          this.dohResolver.configureDirectHttpClient(client);
+          return client;
+        },
+      );
+    }
+  }
+
+  static Dio _buildDefaultDio(DohResolver? _) => Dio(
+        BaseOptions(
+          connectTimeout: const Duration(seconds: 12),
+          receiveTimeout: const Duration(seconds: 18),
+          sendTimeout: const Duration(seconds: 12),
+          followRedirects: true,
+          maxRedirects: 6,
+          responseType: ResponseType.plain,
+          headers: const {
+            'User-Agent': desktopUserAgent,
+            'Accept': 'application/json, text/plain, text/html, */*',
+            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+          },
+          validateStatus: (status) =>
+              status != null && status >= 200 && status < 400,
+        ),
+      );
 
   static const String desktopUserAgent =
       'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
@@ -46,6 +90,240 @@ class HttpClient {
 
   Dio get dio => _dio;
 
+  /// Uri percent-escapes international hostnames. Only decode the host,
+  /// leaving encoded path separators, query parameters and IPv6 zones alone.
+  static String normalizeUrl(String url) {
+    final raw = url.trim();
+    final uri = Uri.tryParse(raw);
+    if (uri == null || !uri.hasAuthority || uri.host.contains(':')) return raw;
+    if (!uri.host.contains('%')) return uri.toString();
+    final host = Uri.decodeComponent(uri.host).toLowerCase();
+    final labels = host.split(RegExp('[.。．｡]'));
+    return uri.replace(host: labels.map(_punycode).join('.')).toString();
+  }
+
+  // RFC 3492 §6.3, bootstring parameters for DNS labels.
+  static String _punycode(String label) {
+    final points = label.runes.toList();
+    final basic = points.where((c) => c < 128).toList();
+    if (basic.length == points.length) return label;
+    final out = StringBuffer('xn--')..write(String.fromCharCodes(basic));
+    if (basic.isNotEmpty) out.write('-');
+    void digit(int d) => out.writeCharCode(d < 26 ? 97 + d : 22 + d);
+    var handled = basic.length, n = 128, delta = 0, bias = 72;
+    while (handled < points.length) {
+      final next = points.where((c) => c >= n).reduce((a, b) => a < b ? a : b);
+      delta += (next - n) * (handled + 1);
+      n = next;
+      for (final c in points) {
+        if (c < n) delta++;
+        if (c != n) continue;
+        var q = delta;
+        for (var k = 36;; k += 36) {
+          final t = (k - bias).clamp(1, 26);
+          if (q < t) break;
+          digit(t + (q - t) % (36 - t));
+          q = (q - t) ~/ (36 - t);
+        }
+        digit(q);
+        var d = delta ~/ (handled == basic.length ? 700 : 2);
+        d += d ~/ (handled + 1);
+        bias = 0;
+        while (d > 455) {
+          d ~/= 35;
+          bias += 36;
+        }
+        bias += 36 * d ~/ (d + 38);
+        delta = 0;
+        handled++;
+      }
+      delta++;
+      n++;
+    }
+    return out.toString();
+  }
+
+  /// Strips embedded `user:pass@` from [rawUrl] so Dart `Dio`/`HttpClient`/DoH
+  /// sockets never drop credentials on first request, and returns the
+  /// corresponding `Authorization: Basic <base64>` header when absent.
+  static ({String cleanUrl, Map<String, String> authHeaders}) extractBasicAuth(
+    String rawUrl, {
+    Map<String, String>? existingHeaders,
+  }) {
+    final trimmed = normalizeUrl(rawUrl);
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || uri.userInfo.isEmpty) {
+      return (cleanUrl: trimmed, authHeaders: const {});
+    }
+    final cleanUri = uri.replace(userInfo: '');
+    final hasAuth = existingHeaders?.keys.any(
+          (k) => k.toLowerCase() == 'authorization',
+        ) ??
+        false;
+    if (hasAuth) {
+      return (cleanUrl: cleanUri.toString(), authHeaders: const {});
+    }
+    String decodedInfo;
+    try {
+      decodedInfo = Uri.decodeComponent(uri.userInfo);
+    } catch (_) {
+      decodedInfo = uri.userInfo;
+    }
+    final token = base64Encode(utf8.encode(decodedInfo));
+    return (
+      cleanUrl: cleanUri.toString(),
+      authHeaders: {'Authorization': 'Basic $token'},
+    );
+  }
+
+  static final RegExp _urlCredentialsPattern = RegExp(
+    r'([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@?#]+)@',
+  );
+  static final RegExp _basicAuthHeaderPattern = RegExp(
+    r'(authorization\s*[:=]\s*basic\s+)[A-Za-z0-9+/=]+',
+    caseSensitive: false,
+  );
+
+  /// Removes `user:pass@` from [rawUrl] for safe logging / cache keying.
+  static String stripUserInfoForDisplay(String rawUrl) {
+    final uri = Uri.tryParse(rawUrl.trim());
+    if (uri == null || uri.userInfo.isEmpty) return rawUrl.trim();
+    return uri.replace(userInfo: '').toString();
+  }
+
+  /// Masks embedded credentials in [rawUrl] for UI display & logs
+  /// (e.g. `https://user:pass@host/path` -> `https://user:***@host/path`),
+  /// preserving username hint while never exposing plaintext passwords.
+  static String maskUserInfoForDisplay(String rawUrl) {
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) return '';
+    final uri = Uri.tryParse(trimmed);
+    if (uri != null && uri.userInfo.isNotEmpty) {
+      final info = uri.userInfo;
+      final colon = info.indexOf(':');
+      final maskedInfo = colon >= 0 ? '${info.substring(0, colon)}:***' : '***';
+      return uri.replace(userInfo: maskedInfo).toString();
+    }
+    return redactCredentialsInText(trimmed);
+  }
+
+  /// Redacts all embedded `scheme://user:pass@` credentials and
+  /// `Authorization: Basic ...` tokens inside arbitrary error messages or logs.
+  static String redactCredentialsInText(String text) {
+    if (text.isEmpty) return text;
+    var out = text;
+    if (out.contains('@')) {
+      out = out.replaceAllMapped(_urlCredentialsPattern, (m) {
+        final schemePrefix = m.group(1)!;
+        final userInfo = m.group(2)!;
+        final colon = userInfo.indexOf(':');
+        final masked =
+            colon >= 0 ? '${userInfo.substring(0, colon)}:***' : '***';
+        return '$schemePrefix$masked@';
+      });
+    }
+    if (out.toLowerCase().contains('basic ')) {
+      out = out.replaceAllMapped(
+        _basicAuthHeaderPattern,
+        (m) => '${m.group(1)}***',
+      );
+    }
+    return out;
+  }
+
+  // Follow redirects here, before dart:io opens a socket to the next host.
+  Future<Response<T>> _request<T>(
+    String url, {
+    required Options options,
+    SearchRequest? directSearch,
+    String method = 'GET',
+    Map<String, dynamic>? queryParameters,
+    Object? data,
+  }) async {
+    final request = SearchRequest.current;
+    final follow = options.followRedirects ?? _dio.options.followRedirects;
+    final validate = options.validateStatus ?? _dio.options.validateStatus;
+    final headers = options.headers!;
+    for (var hops = 0;; hops++) {
+      bool redirect(int? code) =>
+          follow &&
+          (method != 'POST' || code == 303) &&
+          const {301, 302, 303, 307, 308}.contains(code);
+      request?.check();
+      final hop = options.copyWith(
+        method: method,
+        connectTimeout: request != null && directSearch == null
+            ? options.receiveTimeout
+            : null,
+        followRedirects: false,
+        validateStatus: (code) => redirect(code) || validate(code),
+      );
+      final response = directSearch == null
+          ? await _dio.request<T>(
+              url,
+              cancelToken: request?._token,
+              data: data,
+              queryParameters: queryParameters,
+              options: hop,
+            )
+          : await _searchDirectHop<T>(directSearch, url, hop);
+      request?.check();
+      final location = response.headers.value('location');
+      if (!redirect(response.statusCode) || location == null) return response;
+      if (hops >= _dio.options.maxRedirects) {
+        throw DioException(
+            requestOptions: response.requestOptions, message: '重定向次数过多');
+      }
+      final from = response.requestOptions.uri;
+      url = normalizeUrl(from.resolve(location).toString());
+      final to = Uri.parse(url);
+      if (to.scheme != 'http' && to.scheme != 'https') {
+        throw const FormatException('不支持的重定向协议');
+      }
+      if (from.origin != to.origin) {
+        headers.removeWhere((k, _) => const {
+              'authorization',
+              'proxy-authorization',
+              'cookie',
+              'host'
+            }.contains(k.toLowerCase()));
+      }
+      queryParameters = null;
+      if (method == 'POST') {
+        method = 'GET';
+        data = null;
+      }
+    }
+  }
+
+  /// Sends a lightweight `HEAD` request (with embedded Basic Auth extraction)
+  /// to inspect status code & `Content-Length` without downloading large bodies.
+  Future<Response<dynamic>> headResponse(
+    String url, {
+    Map<String, String>? headers,
+    bool mobileUa = false,
+    Duration? receiveTimeout,
+    bool followRedirects = true,
+    bool Function(int?)? validateStatus,
+  }) async {
+    final auth = extractBasicAuth(url, existingHeaders: headers);
+    final mergedHeaders = <String, dynamic>{
+      'User-Agent': mobileUa ? mobileUserAgent : desktopUserAgent,
+      ...auth.authHeaders,
+      ...?headers,
+    };
+    return _request<dynamic>(
+      auth.cleanUrl,
+      method: 'HEAD',
+      options: Options(
+        headers: mergedHeaders,
+        receiveTimeout: receiveTimeout,
+        followRedirects: followRedirects,
+        validateStatus: validateStatus,
+      ),
+    );
+  }
+
   Future<Response<String>> getResponse(
     String url, {
     Map<String, dynamic>? queryParameters,
@@ -55,12 +333,14 @@ class HttpClient {
     bool followRedirects = true,
     bool Function(int?)? validateStatus,
   }) async {
+    final auth = extractBasicAuth(url, existingHeaders: headers);
     final mergedHeaders = <String, dynamic>{
       'User-Agent': mobileUa ? mobileUserAgent : desktopUserAgent,
+      ...auth.authHeaders,
       ...?headers,
     };
-    return _dio.get<String>(
-      url,
+    return _request<String>(
+      auth.cleanUrl,
       queryParameters: queryParameters,
       options: Options(
         headers: mergedHeaders,
@@ -99,12 +379,33 @@ class HttpClient {
     Duration? receiveTimeout,
     bool followRedirects = true,
   }) async {
+    final response = await getBytesResponse(url,
+        queryParameters: queryParameters,
+        headers: headers,
+        mobileUa: mobileUa,
+        receiveTimeout: receiveTimeout,
+        followRedirects: followRedirects);
+    final data = response.data;
+    if (data == null || data.isEmpty) return Uint8List(0);
+    return data is Uint8List ? data : Uint8List.fromList(data);
+  }
+
+  Future<Response<List<int>>> getBytesResponse(
+    String url, {
+    Map<String, dynamic>? queryParameters,
+    Map<String, String>? headers,
+    bool mobileUa = false,
+    Duration? receiveTimeout,
+    bool followRedirects = true,
+  }) async {
+    final auth = extractBasicAuth(url, existingHeaders: headers);
     final mergedHeaders = <String, dynamic>{
       'User-Agent': mobileUa ? mobileUserAgent : desktopUserAgent,
+      ...auth.authHeaders,
       ...?headers,
     };
-    final response = await _dio.get<List<int>>(
-      url,
+    return _request<List<int>>(
+      auth.cleanUrl,
       queryParameters: queryParameters,
       options: Options(
         headers: mergedHeaders,
@@ -113,9 +414,6 @@ class HttpClient {
         followRedirects: followRedirects,
       ),
     );
-    final data = response.data;
-    if (data == null || data.isEmpty) return Uint8List(0);
-    return data is Uint8List ? data : Uint8List.fromList(data);
   }
 
   /// Fetches raw bytes and decodes via UTF-8 (with BOM strip) first, seamlessly
@@ -149,18 +447,24 @@ class HttpClient {
     Duration fallbackTimeout = const Duration(seconds: 5),
   }) async {
     try {
-      final text = await getText(
+      final primary = getText(
         url,
         headers: headers,
         mobileUa: mobileUa,
         receiveTimeout: primaryTimeout,
-      ).timeout(primaryTimeout);
+      );
+      // Dio owns the search timeout. A detached Future.timeout would leave
+      // the primary transfer running concurrently with its fallback.
+      final text = SearchRequest.current == null
+          ? await primary.timeout(primaryTimeout)
+          : await primary;
+      SearchRequest.current?.check();
       if (text.trim().isNotEmpty &&
           !DohResolver.isBlockedResponse(statusCode: 200, body: text)) {
         return text;
       }
     } catch (_) {
-      // Fall through to DoH + physical NIC direct bypass.
+      SearchRequest.current?.check();
     }
     return getTextWithDohBypass(
       url,
@@ -188,23 +492,126 @@ class HttpClient {
       primaryTimeout: primaryTimeout,
       fallbackTimeout: fallbackTimeout,
     );
+    SearchRequest.current?.check();
     return decodeLenientJson(text, allowComments: allowComments);
   }
 
   /// Fetches text via [dohResolver], automatically bypassing Clash Fake-IP
   /// (`198.18.0.0/15`), EdgeOne `567`, `404 MCP_VCLOUD_LIVE`, or timeouts.
+  /// Any cross-origin / scheme-downgrade redirects inside [dohResolver] strip
+  /// `Authorization`, `Proxy-Authorization`, and `Cookie` automatically.
   Future<String> getTextWithDohBypass(
     String url, {
     Map<String, String>? headers,
     Duration? receiveTimeout,
     bool forceBypass = false,
   }) {
+    final auth = extractBasicAuth(url, existingHeaders: headers);
+    final mergedHeaders = <String, String>{
+      ...auth.authHeaders,
+      ...?headers,
+    };
+    final request = SearchRequest.current;
+    if (request != null) {
+      return _searchText(
+          request, auth.cleanUrl, mergedHeaders, receiveTimeout, forceBypass);
+    }
     return dohResolver.getTextWithBypass(
-      url,
-      headers: headers,
+      auth.cleanUrl,
+      headers: mergedHeaders.isEmpty ? null : mergedHeaders,
       receiveTimeout: receiveTimeout,
       forceBypass: forceBypass,
     );
+  }
+
+  // The shared resolver has no per-consumer cancellation API. Keep DNS
+  // shared, and bind each actual transfer (including redirects) to the site.
+  Future<String> _searchText(SearchRequest request, String url,
+      Map<String, String> headers, Duration? timeout, bool forceBypass) async {
+    request.check();
+    if (!headers.keys.any((key) => key.toLowerCase() == 'user-agent')) {
+      headers['User-Agent'] = DohResolver.compatUserAgent;
+    }
+    if (!forceBypass) {
+      try {
+        final text =
+            await getText(url, headers: headers, receiveTimeout: timeout);
+        request.check();
+        if (!DohResolver.isBlockedResponse(statusCode: 200, body: text)) {
+          return text;
+        }
+      } on DioException catch (e) {
+        request.check();
+        final code = e.response?.statusCode;
+        if (code == 404 ||
+            code == 410 ||
+            io.InternetAddress.tryParse(Uri.parse(url).host) != null) {
+          rethrow;
+        }
+      }
+    }
+    final response = await _request<String>(
+      url,
+      directSearch: request,
+      options: Options(
+        headers: headers,
+        responseType: ResponseType.plain,
+        receiveTimeout: timeout,
+        followRedirects: true,
+      ),
+    );
+    return response.data ?? '';
+  }
+
+  // Pin one hop only. _request handles the redirect limit and removes
+  // sensitive headers before resolving the next origin.
+  Future<Response<T>> _searchDirectHop<T>(
+      SearchRequest request, String url, Options hop) async {
+    final host = Uri.parse(url).host;
+    final useDns =
+        host != 'localhost' && io.InternetAddress.tryParse(host) == null;
+    final ips = useDns ? await dohResolver.resolveA(host) : [host];
+    request.check();
+    late final physical = dohResolver.pickPreferredPhysicalIpv4();
+    DioException? lastError;
+    for (final ip in ips) {
+      final canBind =
+          useDns && io.InternetAddress.tryParse(ip)?.isLoopback != true;
+      final source = canBind ? await physical : null;
+      for (final address in [?source, null]) {
+        request.check();
+        final direct = DohResolver.createSniIpDio(
+            host: host, ip: ip, sourceAddress: address);
+        try {
+          final response = await direct.request<T>(
+            url,
+            cancelToken: request._token,
+            options: hop,
+          );
+          request.check();
+          final body = response.data;
+          if (body is String &&
+              DohResolver.isBlockedResponse(
+                  statusCode: response.statusCode, body: body)) {
+            throw DioException(
+                requestOptions: response.requestOptions,
+                response: response,
+                message: '站点拒绝访问');
+          }
+          return response;
+        } on DioException catch (e) {
+          request.check();
+          final code = e.response?.statusCode;
+          if (code == 404 || code == 410) rethrow;
+          lastError = e;
+        } finally {
+          direct.close(force: true);
+        }
+      }
+    }
+    throw lastError ??
+        DioException(
+            requestOptions: RequestOptions(path: url), message: 'DNS 无结果');
   }
 
   Future<dynamic> getJson(
@@ -235,8 +642,10 @@ class HttpClient {
     Duration? receiveTimeout,
     bool Function(int?)? validateStatus,
   }) async {
+    final auth = extractBasicAuth(url, existingHeaders: headers);
     final mergedHeaders = <String, dynamic>{
       'User-Agent': mobileUa ? mobileUserAgent : desktopUserAgent,
+      ...auth.authHeaders,
       ...?headers,
     };
     final body = (contentType == Headers.jsonContentType &&
@@ -244,8 +653,9 @@ class HttpClient {
             data is! String)
         ? jsonEncode(data)
         : data;
-    return _dio.post<String>(
-      url,
+    return _request<String>(
+      auth.cleanUrl,
+      method: 'POST',
       data: body,
       queryParameters: queryParameters,
       options: Options(

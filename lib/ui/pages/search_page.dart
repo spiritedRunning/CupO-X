@@ -9,7 +9,6 @@ import '../../core/models/vod_item.dart';
 import '../../core/sources/pinyin_suggest_service.dart';
 import '../../core/sources/source_manager.dart';
 import '../../core/utils/device_profile.dart';
-import '../../core/utils/poster_url_sanitizer.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/lan_push_qr_dialog.dart';
@@ -75,14 +74,17 @@ class SearchPageState extends State<SearchPage> {
   StreamSubscription<SearchChunk>? _searchSub;
   Timer? _suggestDebounce;
   Timer? _tvAutoSearchDebounce;
-  final List<SearchChunk> _chunks = [];
-  final Set<String> _brokenPosterUrls = {};
-  final Map<String, String> _doubanBackfilledPosters = {};
+  SearchPosterIndex _posters = SearchPosterIndex();
+  final _bySite = <String, SearchChunk>{};
+  final _groups = List.generate(3, (_) => <SearchChunk>[]);
+  final _cards = List.generate(3, (_) => <(SearchChunk, int)>[]);
+  bool _frameQueued = false;
   final Set<String> _doubanAttemptedKeys = {};
   final Queue<({String key, String title, String year})> _doubanQueue =
       Queue<({String key, String title, String year})>();
   int _doubanInFlight = 0;
   int _searchSeq = 0;
+  late int _catalogRevision;
   List<String> _suggestions = const [];
   bool _isSearching = false;
   bool _isSuggesting = false;
@@ -138,6 +140,7 @@ class SearchPageState extends State<SearchPage> {
     super.initState();
     _ownsScrollController = widget.scrollController == null;
     _scrollController = widget.scrollController ?? ScrollController();
+    _catalogRevision = widget.sourceManager.catalogRevision;
     widget.sourceManager.addListener(_onManagerChanged);
     if (widget.externalQuery != null &&
         widget.externalQuery!.trim().isNotEmpty) {
@@ -150,7 +153,13 @@ class SearchPageState extends State<SearchPage> {
   }
 
   void _onManagerChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    if (_catalogRevision != widget.sourceManager.catalogRevision) {
+      _catalogRevision = widget.sourceManager.catalogRevision;
+      _resetResults();
+    } else {
+      setState(() {});
+    }
   }
 
   @override
@@ -204,13 +213,17 @@ class SearchPageState extends State<SearchPage> {
     _scheduleTvDebouncedSearch(next);
   }
 
-  void _onTvClear() {
+  void _clearSearch() {
+    _controller.clear();
+    _resetResults();
+  }
+
+  void _resetResults() {
     _tvAutoSearchDebounce?.cancel();
     _suggestDebounce?.cancel();
     _searchSub?.cancel();
     _searchSeq++;
     _suggestSeq++;
-    _controller.clear();
     setState(() {
       _activeKeyword = '';
       _isSearching = false;
@@ -218,12 +231,7 @@ class SearchPageState extends State<SearchPage> {
       _suggestions = const [];
       _lastSuggestQuery = '';
       _selectedSiteFilter = '';
-      _chunks.clear();
-      _brokenPosterUrls.clear();
-      _doubanBackfilledPosters.clear();
-      _doubanAttemptedKeys.clear();
-      _doubanQueue.clear();
-      _doubanInFlight = 0;
+      _clearChunks();
       _pendingFocusFirstResult = false;
     });
   }
@@ -244,20 +252,10 @@ class SearchPageState extends State<SearchPage> {
     _tvAutoSearchDebounce?.cancel();
     _suggestDebounce?.cancel();
     final trimmed = raw.trim();
-    if (trimmed.isEmpty) {
-      _searchSub?.cancel();
-      _searchSeq++;
-      _suggestSeq++;
-      setState(() {
-        _activeKeyword = '';
-        _isSearching = false;
-        _isSuggesting = false;
-        _suggestions = const [];
-        _lastSuggestQuery = '';
-        _selectedSiteFilter = '';
-        _chunks.clear();
-      });
-      return;
+    if (trimmed.isEmpty ||
+        _activeKeyword.isNotEmpty && trimmed != _activeKeyword) {
+      _resetResults();
+      if (trimmed.isEmpty) return;
     }
 
     final isInitials = PinyinSuggestService.isPinyinInitialQuery(trimmed);
@@ -313,6 +311,11 @@ class SearchPageState extends State<SearchPage> {
   void _onSearchTextChanged(String raw) {
     _suggestDebounce?.cancel();
     final trimmed = raw.trim();
+    if (trimmed.isEmpty ||
+        _activeKeyword.isNotEmpty && trimmed != _activeKeyword) {
+      _resetResults();
+      if (trimmed.isEmpty) return;
+    }
     if (!PinyinSuggestService.isPinyinInitialQuery(trimmed)) {
       _suggestSeq++;
       setState(() {
@@ -382,6 +385,7 @@ class SearchPageState extends State<SearchPage> {
     final kw = rawKeyword.trim();
     if (kw.isEmpty) return;
 
+    _tvAutoSearchDebounce?.cancel();
     _searchSub?.cancel();
     _searchSeq++;
     if (recordHistory) {
@@ -393,12 +397,7 @@ class SearchPageState extends State<SearchPage> {
       _activeKeyword = kw;
       _isSearching = true;
       _selectedSiteFilter = '';
-      _chunks.clear();
-      _brokenPosterUrls.clear();
-      _doubanBackfilledPosters.clear();
-      _doubanAttemptedKeys.clear();
-      _doubanQueue.clear();
-      _doubanInFlight = 0;
+      _clearChunks();
       _pendingFocusFirstResult = focusFirstResultOnArrive;
       if (!isInitials) {
         _suggestions = const [];
@@ -412,69 +411,83 @@ class SearchPageState extends State<SearchPage> {
     }
 
     final currentSearchSeq = _searchSeq;
-    _searchSub = widget.sourceManager.searchStream(kw).listen(
+    void finish() {
+      if (!mounted || currentSearchSeq != _searchSeq || !_isSearching) return;
+      _isSearching = false;
+      _publish();
+    }
+
+    _searchSub = _posters.search(widget.sourceManager, kw).listen(
       (chunk) {
         if (!mounted || currentSearchSeq != _searchSeq) return;
-        if (chunk.completed) {
-          setState(() => _isSearching = false);
-          _scheduleDoubanPosterBackfills(currentSearchSeq);
-          return;
+        if (chunk.completed) return finish();
+        if (chunk.items.isEmpty) return;
+        final first = _bySite.isEmpty;
+        final wogg = SourceManager.isWoggPrioritySite(
+          siteName: chunk.siteName,
+          siteKey: chunk.siteKey,
+        );
+        final group = wogg
+            ? 0
+            : chunk.isPanSite
+                ? 1
+                : 2;
+        _groups[group].add(chunk);
+        _bySite[chunk.siteKey] = chunk;
+        for (var i = 0; i < chunk.items.length; i++) {
+          _cards[group].add((chunk, i));
         }
-        if (chunk.items.isNotEmpty) {
-          final shouldFocusFirst = _pendingFocusFirstResult;
-          if (shouldFocusFirst) {
-            _pendingFocusFirstResult = false;
-          }
-          setState(() {
-            _chunks.add(chunk);
-            _sortAndBackfillChunks();
+        _publish(immediate: first);
+        _scheduleDoubanPosterBackfills(currentSearchSeq);
+        if (_pendingFocusFirstResult) {
+          _pendingFocusFirstResult = false;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted || currentSearchSeq != _searchSeq) return;
+            if (_firstResultFocusNode.canRequestFocus &&
+                _firstResultFocusNode.context != null) {
+              _firstResultFocusNode.requestFocus();
+            }
           });
-          _scheduleDoubanPosterBackfills(currentSearchSeq);
-          if (shouldFocusFirst) {
-            WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (!mounted) return;
-              if (_firstResultFocusNode.canRequestFocus &&
-                  _firstResultFocusNode.context != null) {
-                _firstResultFocusNode.requestFocus();
-              }
-            });
-          }
         }
       },
-      onDone: () {
-        if (mounted && currentSearchSeq == _searchSeq) {
-          setState(() => _isSearching = false);
-          _scheduleDoubanPosterBackfills(currentSearchSeq);
-        }
-      },
-      onError: (_) {
-        if (mounted && currentSearchSeq == _searchSeq) {
-          setState(() => _isSearching = false);
-        }
-      },
+      onDone: finish,
+      onError: (_) => finish(),
     );
   }
 
-  void _sortAndBackfillChunks() {
-    final sorted = SourceManager.sortSearchChunks(
-      _chunks,
-      panFirst: widget.sourceManager.hasCloudDriveBound,
-    );
-    final backfilled = SourceManager.backfillMissingPosters(
-      sorted,
-      blockedUrls: _brokenPosterUrls,
-      externalPosters: _doubanBackfilledPosters,
-    );
-    _chunks
-      ..clear()
-      ..addAll(backfilled);
+  void _clearChunks() {
+    _frameQueued = false;
+    _posters = SearchPosterIndex();
+    _bySite.clear();
+    for (final group in _groups) {
+      group.clear();
+    }
+    for (final cards in _cards) {
+      cards.clear();
+    }
+    _doubanAttemptedKeys.clear();
+    _doubanQueue.clear();
+    _doubanInFlight = 0;
+  }
+
+  void _publish({bool immediate = false}) {
+    if (immediate) {
+      setState(() {});
+      return;
+    }
+    if (_frameQueued) return;
+    _frameQueued = true;
+    final seq = _searchSeq;
+    WidgetsBinding.instance.scheduleFrameCallback((_) {
+      if (!mounted || seq != _searchSeq) return;
+      _frameQueued = false;
+      setState(() {});
+    });
   }
 
   void _handlePosterInvalid(String badUrl) {
-    final trimmed = badUrl.trim();
-    if (trimmed.isEmpty || !_brokenPosterUrls.add(trimmed)) return;
-    if (!mounted) return;
-    setState(_sortAndBackfillChunks);
+    if (!mounted || !_posters.reject(badUrl.trim())) return;
+    _publish();
     _scheduleDoubanPosterBackfills(_searchSeq);
   }
 
@@ -485,23 +498,13 @@ class SearchPageState extends State<SearchPage> {
       return;
     }
 
-    for (final chunk in _chunks) {
-      for (final item in chunk.items) {
-        if (_doubanAttemptedKeys.length >= _maxDoubanBackfillsPerSearch) {
-          break;
-        }
-        if (item.posterUrl.trim().isNotEmpty &&
-            !_brokenPosterUrls.contains(item.posterUrl.trim()) &&
-            !PosterUrlSanitizer.isPlaceholderUrl(item.posterUrl)) {
-          continue;
-        }
-        final key = SourceManager.posterLookupKey(item.title);
-        if (key.isEmpty || !_doubanAttemptedKeys.add(key)) continue;
-        final cleanTitle = TitleCleaner.cleanTitle(item.title);
-        if (cleanTitle.isEmpty) continue;
-        _doubanQueue.add((key: key, title: cleanTitle, year: item.year));
-      }
+    for (final entry in _posters.missing) {
       if (_doubanAttemptedKeys.length >= _maxDoubanBackfillsPerSearch) break;
+      if (!_doubanAttemptedKeys.add(entry.key)) continue;
+      final item = entry.value;
+      final title = TitleCleaner.cleanTitle(item.title);
+      if (title.isEmpty) continue;
+      _doubanQueue.add((key: entry.key, title: title, year: item.year));
     }
 
     _drainDoubanPosterQueue(seq);
@@ -511,6 +514,7 @@ class SearchPageState extends State<SearchPage> {
     while (_doubanInFlight < _maxDoubanBackfillConcurrency &&
         _doubanQueue.isNotEmpty) {
       final job = _doubanQueue.removeFirst();
+      if (!_posters.needsPoster(job.key)) continue;
       _doubanInFlight++;
       unawaited(
         widget.sourceManager.mediaMetaService
@@ -518,11 +522,7 @@ class SearchPageState extends State<SearchPage> {
             .then((meta) {
           if (!mounted || seq != _searchSeq) return;
           final rawPoster = meta?.posterUrl.trim() ?? '';
-          final sanitized = PosterUrlSanitizer.sanitize(rawPoster);
-          if (sanitized.isNotEmpty && !_brokenPosterUrls.contains(sanitized)) {
-            _doubanBackfilledPosters[job.key] = sanitized;
-            setState(_sortAndBackfillChunks);
-          }
+          if (_posters.supply(job.key, rawPoster)) _publish();
         }).catchError((_) {
           // Silent best-effort fallback; keep placeholder intact.
         }).whenComplete(() {
@@ -534,20 +534,30 @@ class SearchPageState extends State<SearchPage> {
     }
   }
 
-  List<VodItem> get _filteredItems {
-    final out = <VodItem>[];
-    for (final chunk in _chunks) {
-      if (_selectedSiteFilter.isNotEmpty &&
-          chunk.siteKey != _selectedSiteFilter) {
-        continue;
-      }
-      out.addAll(chunk.items);
-    }
-    return out;
-  }
+  List<int> get _order => widget.sourceManager.hasCloudDriveBound
+      ? const [0, 1, 2]
+      : const [0, 2, 1];
+
+  List<SearchChunk> get _chunks => [
+        for (final group in _order) ..._groups[group],
+      ];
 
   int get _totalResultCount =>
-      _chunks.fold<int>(0, (sum, c) => sum + c.items.length);
+      _cards[0].length + _cards[1].length + _cards[2].length;
+
+  (SearchChunk, VodItem) _resultAt(int index) {
+    final selected = _bySite[_selectedSiteFilter];
+    if (selected != null) return (selected, selected.items[index]);
+    for (final group in _order) {
+      final cards = _cards[group];
+      if (index < cards.length) {
+        final (chunk, offset) = cards[index];
+        return (chunk, chunk.items[offset]);
+      }
+      index -= cards.length;
+    }
+    throw RangeError.index(index, _cards);
+  }
 
   Future<void> _showLanPushDialog() async {
     await showLanPushQrDialog(
@@ -663,11 +673,12 @@ class SearchPageState extends State<SearchPage> {
     final history = widget.sourceManager.storage.isInitialized
         ? widget.sourceManager.storage.getSearchHistory()
         : const <String>[];
-    final results = _filteredItems;
+    final resultCount =
+        _bySite[_selectedSiteFilter]?.items.length ?? _totalResultCount;
     final showSuggestions = _isSuggesting || _suggestions.isNotEmpty;
     final showHistory = history.isNotEmpty &&
         _controller.text.trim().isEmpty &&
-        _chunks.isEmpty &&
+        _bySite.isEmpty &&
         !_isSearching;
 
     return Padding(
@@ -761,7 +772,7 @@ class SearchPageState extends State<SearchPage> {
                         compact: compactTv,
                         onCharTap: _onTvCharTap,
                         onBackspace: _onTvBackspace,
-                        onClear: _onTvClear,
+                        onClear: _clearSearch,
                         onSearch: _onTvSearchPressed,
                         onMoveRight: _focusRightPanelFromKeyboard,
                         onSwitchSystemKeyboard: () {
@@ -1034,7 +1045,7 @@ class SearchPageState extends State<SearchPage> {
                               const SizedBox(width: 8),
                             ],
                             Text(
-                              '「$_activeKeyword」· 已聚合 $_totalResultCount 条 · ${_chunks.length} 站',
+                              '「$_activeKeyword」· 已聚合 $_totalResultCount 条 · ${_bySite.length} 站',
                               style: const TextStyle(
                                 color: CupoColors.textSecondary,
                                 fontSize: 13,
@@ -1049,11 +1060,11 @@ class SearchPageState extends State<SearchPage> {
                   ),
                 ),
 
-                if (_activeKeyword.isNotEmpty && _chunks.isNotEmpty)
+                if (_activeKeyword.isNotEmpty && _bySite.isNotEmpty)
                   SliverPersistentHeader(
                     pinned: true,
                     delegate: _SiteFilterHeaderDelegate(
-                      chunks: List<SearchChunk>.unmodifiable(_chunks),
+                      chunks: _chunks,
                       selectedSiteFilter: _selectedSiteFilter,
                       totalResultCount: _totalResultCount,
                       horizontalPadding: 0,
@@ -1098,13 +1109,29 @@ class SearchPageState extends State<SearchPage> {
                       ),
                     ),
                   )
-                else if (results.isEmpty && !_isSearching)
-                  const SliverFillRemaining(
+                else if (resultCount == 0 && !_isSearching)
+                  SliverFillRemaining(
                     hasScrollBody: false,
                     child: Center(
-                      child: Text(
-                        '暂无直出片源，可按右键点选上方中文联想片名精准搜索',
-                        style: TextStyle(color: CupoColors.textSecondary),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Text(
+                            '暂无直出片源，可按右键点选上方中文联想片名精准搜索',
+                            style: TextStyle(color: CupoColors.textSecondary),
+                          ),
+                          const SizedBox(height: 14),
+                          CupoTvActionButton(
+                            key: const ValueKey('search_tv_retry_btn'),
+                            variant: CupoTvActionButtonVariant.secondary,
+                            icon: Icons.refresh_rounded,
+                            label: '重新搜索',
+                            onPressed: () => _startSearch(
+                              _activeKeyword,
+                              focusFirstResultOnArrive: true,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   )
@@ -1120,16 +1147,12 @@ class SearchPageState extends State<SearchPage> {
                       ),
                       delegate: SliverChildBuilderDelegate(
                         (_, idx) {
-                          final item = results[idx];
-                          final chunk = _chunks.cast<SearchChunk?>().firstWhere(
-                                (c) => c?.siteKey == item.siteKey,
-                                orElse: () => null,
-                              );
+                          final (chunk, item) = _resultAt(idx);
                           final isLeftCol = idx % columns == 0;
                           final isTopRowWithoutHeader = idx < columns &&
                               !showSuggestions &&
                               !showHistory &&
-                              _chunks.isEmpty;
+                              _bySite.isEmpty;
                           return PosterCard(
                             focusNode: idx == 0 ? _firstResultFocusNode : null,
                             title: item.title,
@@ -1138,8 +1161,7 @@ class SearchPageState extends State<SearchPage> {
                             score: item.score,
                             siteBadge: item.siteName,
                             playSources: item.playSources,
-                            isPanSource: chunk?.isPanSite ??
-                                widget.sourceManager.isPanSiteKey(item.siteKey),
+                            isPanSource: chunk.isPanSite,
                             onPosterInvalid: _handlePosterInvalid,
                             onKeyEvent: (_, event) {
                               if (event is! KeyDownEvent) {
@@ -1161,7 +1183,7 @@ class SearchPageState extends State<SearchPage> {
                             onTap: () => widget.onOpenDetail(item),
                           );
                         },
-                        childCount: results.length,
+                        childCount: resultCount,
                       ),
                     ),
                   ),
@@ -1178,17 +1200,17 @@ class SearchPageState extends State<SearchPage> {
     final history = widget.sourceManager.storage.isInitialized
         ? widget.sourceManager.storage.getSearchHistory()
         : const <String>[];
-    final results = _filteredItems;
-    final columns = isWide
-        ? (MediaQuery.sizeOf(context).width >= 1240 ? 6 : 5)
-        : 3;
+    final resultCount =
+        _bySite[_selectedSiteFilter]?.items.length ?? _totalResultCount;
+    final columns =
+        isWide ? (MediaQuery.sizeOf(context).width >= 1240 ? 6 : 5) : 3;
 
     final viewPadding = MediaQuery.paddingOf(context);
     final hPad = isWide ? 32.0 : 16.0;
     final showHistory = history.isNotEmpty &&
         (_controller.text.trim().isEmpty ||
             !(_activeKeyword.isNotEmpty &&
-                (_chunks.isNotEmpty || _isSearching)));
+                (_bySite.isNotEmpty || _isSearching)));
 
     return Padding(
       padding: EdgeInsets.only(top: viewPadding.top),
@@ -1227,16 +1249,7 @@ class SearchPageState extends State<SearchPage> {
                             ),
                             suffixIcon: _controller.text.isNotEmpty
                                 ? IconButton(
-                                    onPressed: () {
-                                      _suggestDebounce?.cancel();
-                                      _suggestSeq++;
-                                      _controller.clear();
-                                      setState(() {
-                                        _suggestions = const [];
-                                        _isSuggesting = false;
-                                        _lastSuggestQuery = '';
-                                      });
-                                    },
+                                    onPressed: _clearSearch,
                                     icon: const Icon(
                                       Icons.close_rounded,
                                       size: 18,
@@ -1412,7 +1425,7 @@ class SearchPageState extends State<SearchPage> {
                           const SizedBox(width: 8),
                         ],
                         Text(
-                          '已聚合 $_totalResultCount 条 · ${_chunks.length} 站',
+                          '已聚合 $_totalResultCount 条 · ${_bySite.length} 站',
                           style: const TextStyle(
                             color: CupoColors.textSecondary,
                             fontSize: 13,
@@ -1422,18 +1435,18 @@ class SearchPageState extends State<SearchPage> {
                       ],
                     ),
                   ],
-                  SizedBox(height: _chunks.isNotEmpty ? 6 : 12),
+                  SizedBox(height: _bySite.isNotEmpty ? 6 : 12),
                 ],
               ),
             ),
           ),
 
           // Pinned compact 44px site-filter bar (pan/wogg sites pinned right after 全部)
-          if (_activeKeyword.isNotEmpty && _chunks.isNotEmpty)
+          if (_activeKeyword.isNotEmpty && _bySite.isNotEmpty)
             SliverPersistentHeader(
               pinned: true,
               delegate: _SiteFilterHeaderDelegate(
-                chunks: List<SearchChunk>.unmodifiable(_chunks),
+                chunks: _chunks,
                 selectedSiteFilter: _selectedSiteFilter,
                 totalResultCount: _totalResultCount,
                 horizontalPadding: hPad,
@@ -1473,7 +1486,7 @@ class SearchPageState extends State<SearchPage> {
                 ),
               ),
             )
-          else if (results.isEmpty && !_isSearching)
+          else if (resultCount == 0 && !_isSearching)
             SliverFillRemaining(
               hasScrollBody: false,
               child: Padding(
@@ -1483,10 +1496,24 @@ class SearchPageState extends State<SearchPage> {
                   hPad + viewPadding.right,
                   viewPadding.bottom,
                 ),
-                child: const Center(
-                  child: Text(
-                    '未找到匹配影片，请尝试更简短的关键词或检查已启用的站源',
-                    style: TextStyle(color: CupoColors.textSecondary),
+                child: Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Text(
+                        '未找到匹配影片，请尝试更简短的关键词或检查已启用的站源',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: CupoColors.textSecondary),
+                      ),
+                      const SizedBox(height: 14),
+                      CupoTvActionButton(
+                        key: const ValueKey('search_empty_retry_btn'),
+                        variant: CupoTvActionButtonVariant.secondary,
+                        icon: Icons.refresh_rounded,
+                        label: '重新搜索',
+                        onPressed: () => _startSearch(_activeKeyword),
+                      ),
+                    ],
                   ),
                 ),
               ),
@@ -1508,11 +1535,7 @@ class SearchPageState extends State<SearchPage> {
                 ),
                 delegate: SliverChildBuilderDelegate(
                   (_, idx) {
-                    final item = results[idx];
-                    final chunk = _chunks.cast<SearchChunk?>().firstWhere(
-                          (c) => c?.siteKey == item.siteKey,
-                          orElse: () => null,
-                        );
+                    final (chunk, item) = _resultAt(idx);
                     return PosterCard(
                       focusNode: idx == 0 ? _firstResultFocusNode : null,
                       title: item.title,
@@ -1521,13 +1544,12 @@ class SearchPageState extends State<SearchPage> {
                       score: item.score,
                       siteBadge: item.siteName,
                       playSources: item.playSources,
-                      isPanSource: chunk?.isPanSite ??
-                          widget.sourceManager.isPanSiteKey(item.siteKey),
+                      isPanSource: chunk.isPanSite,
                       onPosterInvalid: _handlePosterInvalid,
                       onTap: () => widget.onOpenDetail(item),
                     );
                   },
-                  childCount: results.length,
+                  childCount: resultCount,
                 ),
               ),
             ),

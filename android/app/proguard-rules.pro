@@ -11,3 +11,10 @@
 -keep class * implements com.sun.jna.** { *; }
 -dontwarn com.sun.jna.**
 -keep class io.flutter.plugins.** { *; }
+
+# Keep Android WebView @JavascriptInterface bridge methods for CatVod JS runtime
+-keepattributes *Annotation*
+-keep class com.cupo.cupo_x.**$JsBridge { *; }
+-keepclassmembers class com.cupo.cupo_x.** {
+    @android.webkit.JavascriptInterface <methods>;
+}

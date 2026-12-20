@@ -3,6 +3,7 @@ import 'package:dio/dio.dart';
 import '../models/playback_models.dart';
 import '../models/vod_item.dart';
 import '../storage/storage_service.dart';
+import '../utils/doh_resolver.dart';
 import '../utils/http_client.dart';
 import '../utils/title_cleaner.dart';
 import 'baidu_drive.dart';
@@ -73,14 +74,16 @@ class PreparedPlaybackStream {
 class PanResolver {
   PanResolver({
     required this.storage,
+    HttpClient? httpClient,
     QuarkDriveEngine? quarkDrive,
     UcDriveEngine? ucDrive,
     BaiduDriveEngine? baiduDrive,
     LocalStreamProxy? streamProxy,
-  })  : quark = quarkDrive ?? QuarkDriveEngine(),
-        uc = ucDrive ?? UcDriveEngine(),
-        baidu = baiduDrive ?? BaiduDriveEngine(),
-        streamProxy = streamProxy ?? LocalStreamProxy();
+  })  : quark = quarkDrive ?? QuarkDriveEngine(httpClient: httpClient),
+        uc = ucDrive ?? UcDriveEngine(httpClient: httpClient),
+        baidu = baiduDrive ?? BaiduDriveEngine(httpClient: httpClient),
+        streamProxy = streamProxy ??
+            LocalStreamProxy(dohResolver: httpClient?.dohResolver);
 
   final StorageService storage;
   final QuarkDriveEngine quark;
@@ -416,13 +419,19 @@ class PanResolver {
     required bool useLocalProxy,
     String? fileName,
     List<String> mirrorUrls = const [],
+    bool? isVip,
   }) async {
     final lowerUrl = url.toLowerCase();
     final isPlaylist = LocalStreamProxy.isPlaylistUrl(url);
-    final isBaiduHls = isPlaylist &&
+    final host = Uri.tryParse(url)?.host ?? '';
+    final hasCookieHeader =
+        headers.keys.any((k) => k.toLowerCase() == 'cookie');
+    final isCloudAuthHls = isPlaylist &&
         (lowerUrl.contains('/api/streaming') ||
-            lowerUrl.contains('baidu.com'));
-    if (!useLocalProxy || (isPlaylist && !isBaiduHls)) {
+            lowerUrl.contains('baidu.com') ||
+            DohResolver.isDomesticCloudDriveHost(host) ||
+            hasCookieHeader);
+    if (!useLocalProxy || (isPlaylist && !isCloudAuthHls)) {
       return PreparedPlaybackStream(
         url: url,
         headers: headers,
@@ -436,6 +445,7 @@ class PanResolver {
         headers: headers,
         fileName: fileName,
         mirrorUrls: mirrorUrls,
+        isVip: isVip,
       );
       final token = LocalStreamProxy.tokenFromUrl(proxyUri.toString());
       return PreparedPlaybackStream(

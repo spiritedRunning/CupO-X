@@ -43,7 +43,20 @@ class PlayerTouchGestureLayer extends StatefulWidget {
     this.currentPosition = Duration.zero,
     this.totalDuration = Duration.zero,
     this.onHorizontalSeekCommit,
-  });
+  }) : readProgress = null;
+
+  const PlayerTouchGestureLayer.realtime({
+    super.key,
+    required this.onTap,
+    required this.onDoubleTapDown,
+    required this.allowHorizontalSeek,
+    required this.onHorizontalSeekCommit,
+    required this.readProgress,
+  })  : deviceControls = const PlayerDeviceControls(),
+        currentPosition = Duration.zero,
+        totalDuration = Duration.zero;
+
+  final (Duration, Duration) Function()? readProgress;
 
   /// Minimum top edge exclusion height (logical px) for Control Center / status bar.
   static const double minTopSafeMargin = 44.0;
@@ -91,6 +104,7 @@ class _PlayerTouchGestureLayerState extends State<PlayerTouchGestureLayer>
 
   // Horizontal VOD seek preview state
   bool _isHorizontalSeeking = false;
+  int _seekDurationMs = 0;
   int _seekBaseMs = 0;
   int _seekTargetMs = 0;
 
@@ -270,11 +284,14 @@ class _PlayerTouchGestureLayerState extends State<PlayerTouchGestureLayer>
         _applyVerticalDelta(_accumDy);
       } else {
         _activeAxis = _TouchDragAxis.horizontal;
+        final (position, duration) = widget.readProgress?.call() ??
+            (widget.currentPosition, widget.totalDuration);
         if (widget.allowHorizontalSeek &&
-            widget.totalDuration.inMilliseconds > 0 &&
+            duration.inMilliseconds > 0 &&
             widget.onHorizontalSeekCommit != null) {
           _isHorizontalSeeking = true;
-          _seekBaseMs = widget.currentPosition.inMilliseconds;
+          _seekBaseMs = position.inMilliseconds;
+          _seekDurationMs = duration.inMilliseconds;
           _seekTargetMs = _seekBaseMs;
           _applyHorizontalDelta(_accumDx);
         }
@@ -323,7 +340,7 @@ class _PlayerTouchGestureLayerState extends State<PlayerTouchGestureLayer>
   }
 
   void _applyHorizontalDelta(double dx) {
-    final totalMs = widget.totalDuration.inMilliseconds;
+    final totalMs = _seekDurationMs;
     if (totalMs <= 0) return;
     final width = math.max(240.0, _viewportSize.width);
     // Full screen width scrubs up to 180s (or full duration if shorter).
@@ -449,7 +466,7 @@ class _PlayerTouchGestureLayerState extends State<PlayerTouchGestureLayer>
             Icon(_hudIcon(), color: Colors.white, size: 20),
             const SizedBox(width: 10),
             Text(
-              '${formatPlaybackTime(_seekTargetMs)} / ${formatPlaybackTime(widget.totalDuration.inMilliseconds)}',
+              '${formatPlaybackTime(_seekTargetMs)} / ${formatPlaybackTime(_seekDurationMs)}',
               style: const TextStyle(
                 color: Colors.white,
                 fontSize: 13.5,

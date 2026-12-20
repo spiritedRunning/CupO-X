@@ -1,3 +1,5 @@
+import 'dart:math' show max;
+
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -132,7 +134,7 @@ class _PosterCardState extends State<PosterCard> {
     final cb = widget.onPosterInvalid;
     if (cb == null) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
+      if (!mounted || _reportedInvalidUrl != trimmed) return;
       cb(trimmed);
     });
   }
@@ -444,34 +446,29 @@ class _PosterCardState extends State<PosterCard> {
 
   Widget _buildPosterImage() {
     final url = widget.posterUrl.trim();
-    if (widget.debugImageProvider != null) {
+    if (widget.debugImageProvider == null &&
+        PosterUrlSanitizer.isPlaceholderUrl(url)) {
+      return _buildPlaceholder();
+    }
+    final provider = widget.debugImageProvider ??
+        CachedNetworkImageProvider(url,
+            headers: MediaMetaService.imageHeadersFor(url));
+    return LayoutBuilder(builder: (context, constraints) {
+      final displayWidth = constraints.maxWidth;
+      int? width;
+      if (displayWidth.isFinite && displayWidth > 0) {
+        final pixels =
+            displayWidth * MediaQuery.devicePixelRatioOf(context) * 1.04;
+        width = max(64, (pixels / 64).ceil() * 64);
+      }
       return _GuardedPosterImage(
-        imageProvider: widget.debugImageProvider!,
+        imageProvider: ResizeImage.resizeIfNeeded(width, null, provider),
         placeholder: _buildPlaceholder(),
         onInvalidImage: () => _notifyPosterInvalid(
           url.isNotEmpty ? url : 'debug://poster',
         ),
       );
-    }
-    if (url.isEmpty || PosterUrlSanitizer.isPlaceholderUrl(url)) {
-      return _buildPlaceholder();
-    }
-    return CachedNetworkImage(
-      imageUrl: url,
-      httpHeaders: MediaMetaService.imageHeadersFor(url),
-      fit: BoxFit.cover,
-      fadeInDuration: const Duration(milliseconds: 180),
-      imageBuilder: (_, imageProvider) => _GuardedPosterImage(
-        imageProvider: imageProvider,
-        placeholder: _buildPlaceholder(),
-        onInvalidImage: () => _notifyPosterInvalid(url),
-      ),
-      placeholder: (_, _) => _buildPlaceholder(),
-      errorWidget: (_, _, _) {
-        _notifyPosterInvalid(url);
-        return _buildPlaceholder();
-      },
-    );
+    });
   }
 
   Widget _buildPlaceholder() {
@@ -575,6 +572,7 @@ class _GuardedPosterImageState extends State<_GuardedPosterImage> {
           info.image.width,
           info.image.height,
         );
+        info.dispose();
         final nextValid = !tiny;
         if (tiny && !_notifiedInvalid) {
           _notifiedInvalid = true;

@@ -59,6 +59,7 @@ android {
         applicationId = "com.cupo.x"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
+        // Flutter 3.50.1 & shared_preferences_android require minSdk >= 24.
         minSdk = 24
         targetSdk = 35
         // Uses the version code from pubspec.yaml. When using split APKs, 1000 * ABI_VERSION
@@ -70,12 +71,19 @@ android {
     }
 
     signingConfigs {
+        getByName("debug") {
+            enableV1Signing = true
+            enableV2Signing = true
+        }
         if (hasReleaseSigning) {
             create("release") {
                 storeFile = releaseKeystoreFile
                 storePassword = releaseSigningProps.getProperty("storePassword")
                 keyAlias = releaseSigningProps.getProperty("keyAlias")
                 keyPassword = releaseSigningProps.getProperty("keyPassword")
+                // Required by legacy Xiaomi MIUI TV / Android 6–8 package installers.
+                enableV1Signing = true
+                enableV2Signing = true
             }
         }
     }
