@@ -76,7 +76,7 @@ class _CupoShellState extends State<CupoShell> with WidgetsBindingObserver {
       activeIcon: Icons.bookmarks_rounded,
     ),
     _NavDestination(
-      label: '直播',
+      label: '电视',
       icon: Icons.live_tv_outlined,
       activeIcon: Icons.live_tv_rounded,
     ),
