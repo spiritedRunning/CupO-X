@@ -430,7 +430,7 @@ class _LivePageState extends State<LivePage> {
             Row(
               children: [
                 const Text(
-                  '直播频道',
+                  '电视频道',
                   style: TextStyle(
                     color: CupoColors.textPrimary,
                     fontSize: 20,
@@ -447,7 +447,7 @@ class _LivePageState extends State<LivePage> {
               children: [
                 const Expanded(
                   child: Text(
-                    '直播频道',
+                    '电视频道',
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
